@@ -33,7 +33,7 @@ import { MemoryCache } from './capy/adapters/platform/memory-cache.mjs';
 import { SystemClock } from './capy/adapters/platform/system-clock.mjs';
 import { SystemIds } from './capy/adapters/platform/ulid.mjs';
 import { ConsoleLogger } from './capy/adapters/platform/console-logger.mjs';
-import { createHash } from 'node:crypto';
+import { createHash, randomInt } from 'node:crypto';
 
 const clock = new SystemClock();
 const ids = new SystemIds();
@@ -113,7 +113,7 @@ function proxyWebSocketForAccount(acc) {
     } catch (e) {
       throw new Error(`Capy WebSocket 代理选择失败: ${e.message}`);
     }
-    const Impl = proxy ? createWebSocketFor(proxy.url) : globalThis.WebSocket;
+    const Impl = createWebSocketFor(proxy ? proxy.url : '');
     const ws = new Impl(address, options);
     try {
       ws.binaryType = 'arraybuffer';
@@ -188,7 +188,11 @@ export function createRuntime(acc) {
   const publicApi = new CapyPublicClient(fetchImpl);
   const WebSocketImpl = proxyWebSocketForAccount(acc);
   const realtime = cfg.REALTIME_ENABLED ? new RealtimeClient({ WebSocketImpl }) : undefined;
-  const deviceName = acc.deviceName || cfg.DEVICE_NAME || `capy2api-${String(acc.id).slice(-6)}`;
+  const deviceName = acc.deviceName || cfg.DEVICE_NAME || randomDeviceName();
+  if (!acc.deviceName && deviceName) {
+    acc.deviceName = deviceName;
+    store.saveSoon();
+  }
   const runtimeDevice = new HeadlessDeviceRuntime({
     app,
     store: deviceStore,
@@ -426,6 +430,17 @@ export function createRuntime(acc) {
     close,
     logger: accountLogger(acc),
   };
+}
+
+/**
+ * Stable-looking random device name (persisted on the account) so upstream
+ * workspace titles like "<name> Worktree" don't leak the gateway name.
+ */
+function randomDeviceName() {
+  const adjectives = ['blue', 'calm', 'swift', 'quiet', 'bold', 'lucky', 'green', 'silver', 'amber', 'bright', 'warm', 'cool', 'gentle', 'rapid', 'steady', 'mellow'];
+  const animals = ['fox', 'otter', 'panda', 'tiger', 'eagle', 'whale', 'koala', 'lynx', 'heron', 'dolphin', 'badger', 'falcon', 'robin', 'marten', 'ibis', 'yak'];
+  const pick = (list) => list[randomInt(list.length)];
+  return `${pick(adjectives)}-${pick(animals)}-${randomInt(1000, 10000)}`;
 }
 
 export function getRuntime(acc) {

@@ -307,14 +307,18 @@ function tunnelAgentFor(proxyUrl) {
  * Return a WebSocket implementation bound to one proxy. The returned class has
  * the same surface as globalThis.WebSocket (addEventListener / send / close),
  * which the Capy modules rely on.
+ *
+ * Always use the `ws` package, never Node's built-in WebSocket: the Capy modules
+ * pass custom handshake headers (origin / user-agent / authorization) which the
+ * built-in implementation silently drops (it only understands subprotocols),
+ * breaking the realtime channel and headless device tunnel.
  */
 export function createWebSocketFor(proxyUrl) {
   const url = normalizeProxyUrl(proxyUrl);
-  if (!url) return globalThis.WebSocket;
-  const agent = tunnelAgentFor(url);
+  const agent = url ? tunnelAgentFor(url) : undefined;
   return class ProxyWebSocket extends WS {
     constructor(address, options) {
-      super(address, { ...(options || {}), agent });
+      super(address, { ...(options || {}), ...(agent ? { agent } : {}) });
       this.binaryType = 'arraybuffer';
     }
   };

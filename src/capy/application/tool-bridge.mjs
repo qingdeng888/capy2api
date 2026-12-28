@@ -447,7 +447,8 @@ export class ToolBridgeHub {
   now;
   constructor(options = {}) {
     this.batchMs = Math.max(1, options.batchMs ?? 100);
-    this.waitMs = Math.max(1000, options.waitMs ?? 300000);
+    // Tool bridges can wait through very long reasoning turns (15+ minutes).
+    this.waitMs = Math.max(1000, options.waitMs ?? 1800000);
     this.now = options.now ?? (() => Date.now());
   }
   register(jamId, context = {}) {

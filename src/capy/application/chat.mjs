@@ -8,6 +8,10 @@ import { forcedToolName, isBridgeableHandler, nativeToolCode, parseClientTools, 
 const JWT_TTL_MS = 50000;
 const MAX_JWT_ENTRIES = 128;
 const STALE_PROBE_MS = 90_000;
+// Long turns (15+ minutes of reasoning) can outlive a single public SSE
+// connection; reconnect with the Last-Event-ID cursor and resume.
+const PUBLIC_SSE_MAX_ATTEMPTS = 3;
+const PUBLIC_SSE_RETRY_MS = 300;
 
 export class ChatUseCase {
   options;
@@ -120,6 +124,10 @@ export class ChatUseCase {
     let release = () => {};
     let startGeneration = 0;
     let reuseFailure = null;
+    // Reusing a thread replays its whole history on the public SSE stream, so
+    // seed an event cursor BEFORE the new turn is sent, to tell the new turn's
+    // frames apart from old committed transcripts.
+    let fallbackCursor = "";
 
     if (reuseEntry) {
       target = reuseEntry.target;
@@ -387,6 +395,8 @@ export class ChatUseCase {
     if (continuation && toolBridgeHub && realtimeAvailable)
       toolBridgeActive = true;
     if (reused) {
+      if (entry?.jamId)
+        fallbackCursor = await this.latestEventId(jwt, session.orgId, entry.jamId, undefined, session.clientId);
       if (continuation) {
         prompt = "";
       } else if (entry.toolHash && !toolHash) {
@@ -614,6 +624,12 @@ export class ChatUseCase {
       }
     }
     try {
+      // Content deltas already streamed over the realtime channel; used to
+      // reconcile if the realtime connection dies mid-turn and we fall back
+      // to the authoritative public SSE stream.
+      let realtimeContent = "";
+      let fallbackBase = "";
+      let publicFallback = false;
       if (realtime) {
         let emitted = false;
         let emittedText = false;
@@ -762,6 +778,7 @@ export class ChatUseCase {
             if (event.type === "delta") {
               emitted = true;
               emittedText = true;
+              realtimeContent += event.text;
               yield event;
               continue;
             }
@@ -842,16 +859,30 @@ export class ChatUseCase {
             yield* finishWithReasoning(true);
             return;
           }
-          if (emitted) {
-            if (isAccountSuspended(error))
-              this.options.device.noteSuspended?.(session);
-            yield {
-              type: "error",
-              error: error instanceof CapyError ? error : new CapyError("upstream_unavailable", errorMessage(error), { cause: error })
-            };
-            return;
-          }
-          if (reused) {
+          if (isAccountSuspended(error))
+            this.options.device.noteSuspended?.(session);
+          const realtimeError = error && (
+            error.name === "RealtimeUnavailableError"
+            || (typeof error.code === "string" && error.code.startsWith("realtime"))
+          );
+          if (realtimeError) {
+            // The realtime channel is only an early-stream enhancement: the
+            // upstream turn keeps running when the socket closes (the server
+            // sends a 1000 close after a few minutes of long reasoning). Fall
+            // back to the public SSE stream instead of failing the request.
+            try {
+              await realtimeIterator?.return?.();
+            } catch {}
+            if (toolBridgeActive && thread?.id) {
+              toolBridgeHub.closeSession(thread.id);
+              toolBridgeHub.unregister(thread.id, "实时流已断开，回退公开流");
+              toolBridgeSession = null;
+            }
+            if (thread?.id)
+              nativeToolGuard?.unblock(thread.id);
+            fallbackBase = realtimeContent;
+            publicFallback = true;
+          } else {
             yield {
               type: "error",
               error: error instanceof CapyError ? error : new CapyError("upstream_unavailable", errorMessage(error), { cause: error })
@@ -860,16 +891,89 @@ export class ChatUseCase {
           }
         }
       }
-      if (reused) {
+      if (reused && !publicFallback) {
         yield { type: "error", error: new CapyError("upstream_unavailable", "复用线程需要实时流") };
         return;
       }
+      // Reconcile public SSE text against what the realtime channel already
+      // delivered, so a fallback never duplicates or drops the visible answer.
+      let pubAccum = "";
+      let pubPublished = fallbackBase;
+      const reconcileCumulative = (cumulative) => {
+        if (!cumulative || cumulative.length <= pubPublished.length)
+          return "";
+        if (pubPublished && !cumulative.startsWith(pubPublished))
+          return "";
+        const out = cumulative.slice(pubPublished.length);
+        pubPublished = cumulative;
+        return out;
+      };
+      const reconcileDelta = (text) => {
+        pubAccum += text;
+        return reconcileCumulative(pubAccum);
+      };
+      const reconcileFinal = (text) => {
+        if (text && text.length > pubAccum.length)
+          pubAccum = text;
+        return reconcileCumulative(pubAccum);
+      };
       const normalizer = new PublicSseNormalizer;
-      for await (const frame of this.options.publicApi.streamThread(session.accessToken, thread.id, run.signal)) {
-        for (const event of normalizer.push(frame))
-          yield event;
-        if (normalizer.completed)
-          break;
+      let cursor = "";
+      let publicError = null;
+      for (let attempt = 1; attempt <= PUBLIC_SSE_MAX_ATTEMPTS; attempt += 1) {
+        try {
+          const afterId = cursor || fallbackCursor;
+          const streamOptions = {
+            // Never ask the server to close on run end: a freshly queued
+            // message may not have moved the thread to "working" yet, and
+            // until=run would then close the stream immediately. The
+            // normalizer ends the loop on the run-end event instead.
+            untilRun: false,
+            ...(afterId ? { after: afterId } : {}),
+          };
+          for await (const frame of this.options.publicApi.streamThread(
+            session.accessToken,
+            thread.id,
+            run.signal,
+            streamOptions,
+          )) {
+            if (frame.id)
+              cursor = frame.id;
+            for (const event of normalizer.push(frame)) {
+              if (event.type === "delta") {
+                const out = reconcileDelta(event.text);
+                if (out)
+                  yield { type: "delta", text: out };
+                continue;
+              }
+              yield event;
+            }
+            if (normalizer.completed)
+              break;
+          }
+          if (normalizer.completed || normalizer.hasError)
+            break;
+          publicError = new CapyError("upstream_unavailable", "Capy 公开流在完成前中断");
+        } catch (error) {
+          if (isAbort(error) || run.signal?.aborted)
+            throw error;
+          publicError = error;
+        }
+        if (attempt < PUBLIC_SSE_MAX_ATTEMPTS) {
+          await new Promise((resolve) => {
+            const timer = setTimeout(resolve, PUBLIC_SSE_RETRY_MS * attempt);
+            timer.unref?.();
+            run.signal?.addEventListener("abort", () => {
+              clearTimeout(timer);
+              resolve();
+            }, { once: true });
+          });
+          if (run.signal?.aborted)
+            throw new DOMException("Aborted", "AbortError");
+          continue;
+        }
+        if (publicError)
+          throw publicError;
       }
       if (!normalizer.text && !normalizer.hasError) {
         const failure = await this.jamFailure(jwt, session.orgId, thread.id, run.signal, session.clientId);
@@ -880,6 +984,12 @@ export class ChatUseCase {
       }
       const finishEvents = normalizer.finish();
       for (const event of finishEvents) {
+        if (event.type === "final") {
+          const out = reconcileFinal(event.text);
+          if (out)
+            yield { type: "delta", text: out };
+          continue;
+        }
         if (event.type === "done") {
           completedNormally = true;
           finalizeThread();
@@ -1072,6 +1182,19 @@ export class ChatUseCase {
     } finally {
       if (this.jwtInflight.get(key) === task)
         this.jwtInflight.delete(key);
+    }
+  }
+  async latestEventId(jwt, orgId, jamId, signal, clientId) {
+    try {
+      const events = await this.options.app.getJamEvents(jwt, orgId, jamId, signal, clientId);
+      let latest = "";
+      for (const event of events) {
+        if (event && typeof event.id === "string" && event.id > latest)
+          latest = event.id;
+      }
+      return latest;
+    } catch {
+      return "";
     }
   }
 }

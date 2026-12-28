@@ -18,16 +18,28 @@ export class RealtimeUnavailableError extends Error {
   }
 }
 
-function jwtExpMs(token) {
+/**
+ * Renewal delay computed from the token's own lifetime (exp - iat) rather than
+ * comparing exp against the local clock. Hosts whose clock runs behind the
+ * Capy/Clerk server would otherwise keep the socket on an expired token for
+ * minutes, and the gateway closes it with code 1000 mid-turn.
+ */
+function jwtRenewDelayMs(token) {
   const parts = String(token ?? "").split(".");
   if (parts.length < 2)
-    return 0;
+    return AUTH_RENEW_FALLBACK_MS;
   try {
     const payload = JSON.parse(Buffer.from(parts[1], "base64url").toString("utf8"));
     const exp = Number(payload?.exp);
-    return Number.isFinite(exp) && exp > 0 ? exp * 1000 : 0;
+    const iat = Number(payload?.iat);
+    if (!Number.isFinite(exp) || exp <= 0)
+      return AUTH_RENEW_FALLBACK_MS;
+    const ttlMs = Number.isFinite(iat) && iat > 0 && exp > iat
+      ? (exp - iat) * 1000
+      : Math.max(1000, exp * 1000 - Date.now());
+    return Math.max(10000, ttlMs - 5000);
   } catch {
-    return 0;
+    return AUTH_RENEW_FALLBACK_MS;
   }
 }
 
@@ -366,10 +378,7 @@ export class RealtimeClient {
       }
       if (closed)
         return;
-      const exp = jwtExpMs(currentToken);
-      const delay = exp > 0
-        ? Math.max(10000, exp - Date.now() - 5000)
-        : AUTH_RENEW_FALLBACK_MS;
+      const delay = jwtRenewDelayMs(currentToken);
       authTimer = setTimeout(async () => {
         authTimer = null;
         if (closed)

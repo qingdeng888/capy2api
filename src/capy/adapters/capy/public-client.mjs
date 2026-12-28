@@ -48,7 +48,7 @@ function modelDefault(value) {
     ...skipped.length > 0 ? { skipped } : {}
   };
 }
-export const DEFAULT_SSE_IDLE_MS = 120000;
+export const DEFAULT_SSE_IDLE_MS = 300000;
 
 export class CapyPublicClient {
   fetchImpl;
@@ -77,15 +77,19 @@ export class CapyPublicClient {
       ...fallback ? { default: fallback } : {}
     };
   }
-  async* streamThread(apiKey, threadId, signal) {
-    const url = `${CAPY_PUBLIC}/threads/${encodeURIComponent(threadId)}/stream?until=run`;
+  async* streamThread(apiKey, threadId, signal, options = {}) {
+    const after = typeof options.after === 'string' ? options.after.trim() : '';
+    const untilRun = options.untilRun !== false;
+    const query = `${untilRun ? 'until=run' : ''}${after ? `${untilRun ? '&' : ''}after=${encodeURIComponent(after)}` : ''}`;
+    const url = `${CAPY_PUBLIC}/threads/${encodeURIComponent(threadId)}/stream?${query}`;
     let response;
     try {
       response = await fetchWith429Retry(this.fetchImpl, url, {
         method: "GET",
         headers: {
           ...publicHeaders(apiKey),
-          accept: "text/event-stream"
+          accept: "text/event-stream",
+          ...after ? { "last-event-id": after } : {}
         },
         ...signal ? { signal } : {}
       }, { maxRetries: MAX_429_RETRIES });
