@@ -361,8 +361,7 @@ async function runOneAttempt(ctx, acc, body, isResponses, req, signal) {
       ? { promptVariant: 'minimal' }
       : {}),
   };
-  const events = sanitizeMessageUserStream(rt.chat.stream({
-    ...session,
+  const events = sanitizeMessageUserStream(rt.chat.stream(session, {
     ...requestBody,
     messages: attached.messages,
   }, run));
