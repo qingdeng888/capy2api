@@ -401,7 +401,11 @@ export class ChatUseCase {
     let askBlocked = false;
     const ensureInterrupted = async () => {
       const activeJamId = thread?.id || entry?.jamId || "";
-      if (completedNormally || !activeJamId || interrupted || interruptAttempted || askBlocked)
+      // A JSON-envelope tool call is a normal intermediate step: the client
+      // will send the tool result on the next turn reusing the same jam.
+      // Interrupting here races with the server's delivery-reminder turn and
+      // can leave the thread stuck in `working`.
+      if (completedNormally || (run.toolCallDetected && !run.signal?.aborted) || !activeJamId || interrupted || interruptAttempted || askBlocked)
         return;
       interruptAttempted = true;
       const ok = await this.interruptWithTimeout(jwt, session.orgId, activeJamId, session.clientId);
@@ -767,7 +771,7 @@ export class ChatUseCase {
       } catch (error) {
         await realtimeIterator?.return?.();
         if (toolBridgeSession) {
-          toolBridgeHub.closeSession(thread.id);
+          toolBridgeHub.closeSession(thread.id, toolBridgeSession);
           toolBridgeHub.unregister(thread.id, "读取线程失败");
           nativeToolGuard?.unblock(thread.id);
         }
@@ -785,7 +789,7 @@ export class ChatUseCase {
         askBlocked = true;
         await realtimeIterator?.return?.();
         if (toolBridgeSession) {
-          toolBridgeHub.closeSession(thread.id);
+          toolBridgeHub.closeSession(thread.id, toolBridgeSession);
           toolBridgeHub.unregister(thread.id, "线程阻塞");
           nativeToolGuard?.unblock(thread.id);
         }
@@ -839,6 +843,14 @@ export class ChatUseCase {
           run.needsProbe = true;
           completedNormally = true;
           finalizeThread(true);
+          // Emit the tool call with the session already released. The client
+          // posts the tool result immediately and may open a fresh JamSession
+          // for the same jam before this generator's finally runs; closing the
+          // session here, by instance, avoids tearing down that new turn.
+          if (toolBridgeSession && thread?.id) {
+            toolBridgeHub.closeSession(thread.id, toolBridgeSession);
+            toolBridgeSession = null;
+          }
           yield { type: "tool", calls };
         };
         let onToolBridgeAbort = null;
@@ -1047,7 +1059,7 @@ export class ChatUseCase {
               await realtimeIterator?.return?.();
             } catch {}
             if (toolBridgeActive && thread?.id) {
-              toolBridgeHub.closeSession(thread.id);
+              toolBridgeHub.closeSession(thread.id, toolBridgeSession);
               toolBridgeHub.unregister(thread.id, "实时流已断开，回退公开流");
               toolBridgeSession = null;
             }
@@ -1192,7 +1204,7 @@ export class ChatUseCase {
       release({ touch: completedNormally });
       if (toolBridgeActive) {
         if (toolBridgeSession && activeJamId)
-          toolBridgeHub.closeSession(activeJamId);
+          toolBridgeHub.closeSession(activeJamId, toolBridgeSession);
         if (!heldToolEmitted && activeJamId) {
           toolBridgeHub.unregister(activeJamId, "工具桥已关闭");
           if (!guardSticky)
@@ -1210,7 +1222,7 @@ export class ChatUseCase {
       }
       if (thread?.id && !heldToolEmitted) {
         if (toolBridgeActive) {
-          toolBridgeHub?.closeSession?.(thread.id);
+          toolBridgeHub?.closeSession?.(thread.id, toolBridgeSession);
           toolBridgeHub?.unregister?.(thread.id, "请求失败");
         }
         if (!guardSticky)

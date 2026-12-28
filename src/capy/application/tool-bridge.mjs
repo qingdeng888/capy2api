@@ -41,7 +41,8 @@ const ARG_KEYS = {
   offset: ["offset", "start_line", "startLine", "from"],
   limit: ["limit", "lines", "num_lines", "numLines", "count", "to"],
   timeout: ["timeout", "timeout_ms", "timeoutMs"],
-  cwd: ["cwd", "workdir", "working_directory", "directory"]
+  cwd: ["cwd", "workdir", "working_directory", "directory"],
+  description: ["description", "summary", "title", "reason"]
 };
 
 const REQUIRED_NONEMPTY = /(path|file|command|cmd|old|patch|query|name)/iu;
@@ -296,10 +297,33 @@ function missingRequired(args, tool) {
   return "";
 }
 
+function describeClientCall(handler, params) {
+  const args = params && typeof params === "object" && !Array.isArray(params) ? params : {};
+  for (const key of ["description", "summary", "title", "reason"]) {
+    const value = args[key];
+    if (typeof value === "string" && value.trim())
+      return value.trim().slice(0, 200);
+  }
+  const command = args.command ?? args.cmd ?? args.script;
+  if (typeof command === "string" && command.trim())
+    return command.trim().split(/\r?\n/u)[0].slice(0, 100);
+  const file = args.path ?? args.file_path ?? args.filepath ?? args.file;
+  if (typeof file === "string" && file.trim())
+    return `${handler} ${file.trim()}`.slice(0, 200);
+  return `${handler} call`;
+}
+
 export function buildClientCall(handler, params, tool) {
   const args = buildArguments(handler, params, tool);
   if (!args)
     return { error: `无法把 ${handler} 映射到客户端工具 ${tool.name}` };
+  // Many clients (e.g. DSH) declare a required human-readable `description`
+  // on bash/run tools, while Capy native invocations only carry `command`.
+  // Fill it from the native arguments when the client schema asks for one.
+  const properties = propertiesOf(tool);
+  const descriptionKey = pickKey(properties, ARG_KEYS.description, "");
+  if (descriptionKey && (args[descriptionKey] === undefined || args[descriptionKey] === null || String(args[descriptionKey]).trim() === ""))
+    args[descriptionKey] = describeClientCall(handler, params);
   const missing = missingRequired(args, tool);
   if (missing)
     return { error: `调用 ${tool.name} 缺少必需参数 ${missing}` };
@@ -768,12 +792,17 @@ export class ToolBridgeHub {
     const session = this.sessions.get(jamId);
     return session && !session.closed && !session.queue.closed ? session : null;
   }
-  closeSession(jamId) {
-    const session = this.sessions.get(jamId);
-    if (!session)
+  closeSession(jamId, expected) {
+    const current = this.sessions.get(jamId);
+    if (!current)
+      return;
+    // Only close the session this request owns. A tool-call round ends the
+    // current stream, and the caller immediately starts the next turn on the
+    // same jam; closing by jamId alone would tear down the new session.
+    if (expected && expected !== current)
       return;
     this.sessions.delete(jamId);
-    session.close();
+    current.close();
   }
   handleTimeout(jamId) {
     const context = this.contexts.get(jamId);

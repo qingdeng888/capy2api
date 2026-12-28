@@ -319,6 +319,30 @@ export function encodeResponsesStream(events, meta, usage, onCancel, onFinish) {
   let toolText = "";
   let emittedText = false;
   const items = new Map;
+  // See encodeChatStream: keep clients' stream idle watchdogs alive through
+  // long upstream silences with a minimal reasoning delta every 30s.
+  const heartbeatMs = Number(meta?.heartbeatMs) > 0 ? Number(meta.heartbeatMs) : 30000;
+  let nextStep = null;
+  const nextWithHeartbeat = async () => {
+    if (!nextStep)
+      nextStep = iterator.next().then((value) => ({ value }), (error) => ({ error }));
+    let timer;
+    const timeout = new Promise((resolve) => {
+      timer = setTimeout(() => resolve({ heartbeat: true }), heartbeatMs);
+      timer.unref?.();
+    });
+    try {
+      const result = await Promise.race([nextStep, timeout]);
+      if (result.heartbeat)
+        return { heartbeat: true };
+      nextStep = null;
+      if (result.error)
+        throw result.error;
+      return { step: result.value };
+    } finally {
+      clearTimeout(timer);
+    }
+  };
 
   const stream = new ReadableStream({
     async pull(controller) {
@@ -460,15 +484,28 @@ export function encodeResponsesStream(events, meta, usage, onCancel, onFinish) {
         for (;;) {
           if (lifecycle.closed)
             return;
-          let step;
+          let next;
           try {
-            step = await iterator.next();
+            next = await nextWithHeartbeat();
           } catch (error) {
             await fail(error);
             return;
           }
           if (lifecycle.closed)
             return;
+          if (next.heartbeat) {
+            if (!startReasoning() || !push("response.reasoning_summary_text.delta", {
+              type: "response.reasoning_summary_text.delta",
+              item_id: reasoningId,
+              output_index: reasoningIndex,
+              summary_index: 0,
+              delta: "\u200b",
+            })) {
+              await lifecycle.abort(controller);
+            }
+            return;
+          }
+          const step = next.step;
           if (step.done) {
             await fail(new CapyError("upstream_unavailable", "上游流在完成前中断"));
             return;
