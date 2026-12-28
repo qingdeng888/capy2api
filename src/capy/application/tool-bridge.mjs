@@ -688,8 +688,16 @@ export class ToolBridgeHub {
   }
   sessionFor(jamId, options = {}) {
     const existing = this.sessions.get(jamId);
-    if (existing && !existing.closed)
+    if (existing && !existing.closed && !existing.queue.closed)
       return existing;
+    if (existing) {
+      // The underlying realtime stream ended (pump closed the queue) but the
+      // session object was never torn down; drop it and open a fresh one.
+      try {
+        existing.close();
+      } catch {}
+      this.sessions.delete(jamId);
+    }
     const session = new JamSession({
       jamId,
       realtime: options.realtime,
@@ -705,7 +713,7 @@ export class ToolBridgeHub {
   }
   sessionOf(jamId) {
     const session = this.sessions.get(jamId);
-    return session && !session.closed ? session : null;
+    return session && !session.closed && !session.queue.closed ? session : null;
   }
   closeSession(jamId) {
     const session = this.sessions.get(jamId);

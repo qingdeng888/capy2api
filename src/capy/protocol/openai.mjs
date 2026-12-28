@@ -287,7 +287,7 @@ export function encodeChatStream(events, meta, usage, onCancel) {
         roleSent = true;
         push(encodeChunk(meta, { role: "assistant", content: "" }));
       };
-      const finish = () => {
+      const finish = async () => {
         if (closed)
           return;
         push(encodeChunk(meta, {}, "stop"));
@@ -299,13 +299,19 @@ export function encodeChatStream(events, meta, usage, onCancel) {
         }
         push(SSE_DONE);
         closed = true;
+        try {
+          await iterator.return?.(undefined);
+        } catch {}
         controller.close();
       };
-      const fail = (error) => {
+      const fail = async (error) => {
         if (closed)
           return;
         push(encodeSseError(error));
         closed = true;
+        try {
+          await iterator.return?.(undefined);
+        } catch {}
         controller.close();
       };
       for (;; ) {
@@ -315,13 +321,13 @@ export function encodeChatStream(events, meta, usage, onCancel) {
         try {
           step = await iterator.next();
         } catch (error) {
-          fail(error);
+          await fail(error);
           return;
         }
         if (closed)
           return;
         if (step.done) {
-          fail(new CapyError("upstream_unavailable", "上游流在完成前中断"));
+          await fail(new CapyError("upstream_unavailable", "上游流在完成前中断"));
           return;
         }
         const event = step.value;
@@ -375,15 +381,18 @@ export function encodeChatStream(events, meta, usage, onCancel) {
           }
           push(SSE_DONE);
           closed = true;
+          try {
+            await iterator.return?.(undefined);
+          } catch {}
           controller.close();
           return;
         }
         if (event.type === "error") {
-          fail(event.error);
+          await fail(event.error);
           return;
         }
         if (event.type === "done") {
-          finish();
+          await finish();
           return;
         }
       }

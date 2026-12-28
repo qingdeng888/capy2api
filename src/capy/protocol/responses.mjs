@@ -375,7 +375,7 @@ export function encodeResponsesStream(events, meta, usage, onCancel) {
           part: { type: "output_text", text: "", annotations: [] },
         });
       };
-      const finish = () => {
+      const finish = async () => {
         if (closed)
           return;
         sendCreated();
@@ -440,9 +440,12 @@ export function encodeResponsesStream(events, meta, usage, onCancel) {
           })),
         });
         closed = true;
+        try {
+          await iterator.return?.(undefined);
+        } catch {}
         controller.close();
       };
-      const fail = (error) => {
+      const fail = async (error) => {
         if (closed)
           return;
         sendCreated();
@@ -455,6 +458,9 @@ export function encodeResponsesStream(events, meta, usage, onCancel) {
           response: responseBody(meta, "failed", [], undefined, { code, message }),
         });
         closed = true;
+        try {
+          await iterator.return?.(undefined);
+        } catch {}
         controller.close();
       };
       for (;;) {
@@ -464,13 +470,13 @@ export function encodeResponsesStream(events, meta, usage, onCancel) {
         try {
           step = await iterator.next();
         } catch (error) {
-          fail(error);
+          await fail(error);
           return;
         }
         if (closed)
           return;
         if (step.done) {
-          fail(new CapyError("upstream_unavailable", "上游流在完成前中断"));
+          await fail(new CapyError("upstream_unavailable", "上游流在完成前中断"));
           return;
         }
         const event = step.value;
@@ -550,15 +556,15 @@ export function encodeResponsesStream(events, meta, usage, onCancel) {
             });
             items.set(outputIndex, item);
           }
-          finish();
+          await finish();
           return;
         }
         if (event.type === "error") {
-          fail(event.error);
+          await fail(event.error);
           return;
         }
         if (event.type === "done") {
-          finish();
+          await finish();
           return;
         }
       }
