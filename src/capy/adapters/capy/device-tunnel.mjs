@@ -5,6 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import { accountKey } from "../../domain/account.mjs";
 import { CapyError, accountSuspendedError, isAccountSuspended } from "../../domain/errors.mjs";
+import { raceWithSignal } from "../../application/shared-inflight.mjs";
 import { detectGitRepo, isPathInside, normalizePathForMatch, normalizeWorkspace } from "../../domain/workspace.mjs";
 import { dpapiProtect, dpapiUnprotect } from "../platform/dpapi.mjs";
 import { ulid } from "../platform/ulid.mjs";
@@ -23,6 +24,7 @@ const STREAM_IDLE_TIMEOUT_MS = 60000;
 const BASH_OUTPUT_LIMIT = 4 * 1024 * 1024;
 const AUDIT_COMMAND_LIMIT = 200;
 const PING_INTERVAL_MS = 10000;
+const PONG_TIMEOUT_MS = 10000;
 const SUSPENDED_BACKOFF_MS = 60000;
 export function newInstallId() {
   return `inst_${randomUUID().replaceAll("-", "")}`;
@@ -627,9 +629,62 @@ function truncateLine(line, maxChars) {
   const points = Array.from(line);
   return points.length > maxChars ? `${points.slice(0, maxChars).join("")}... (line truncated to ${maxChars} chars)` : line;
 }
+const HARNESS_HANDLERS = new Set([
+  "worktree_ensure",
+  "worktree_list",
+  "context_scan",
+  "workspace_index"
+]);
+const INTERNAL_WORKTREE_PROBE_PATTERNS = [
+  /\bcapy-context-scan-(?:discovery|section)\b/u,
+  /\bls\s+-1Ap\b/u,
+  /\bgit\s+-C\b[\s\S]*\brev-parse\s+--show-toplevel\b/u,
+  /\bgit\s+-C\b[\s\S]*\bls-files\s+-z\s+--cached\s+--others\s+--exclude-standard\b/u
+];
+const BROKEN_GIT_TOPLEVEL_PROBE = /^\s*git\s+-C\s+['"]?fatal:\s+not a git repository\b[\s\S]*\bls-files\b/iu;
+
+function commandReferencesWorktreeBase(command, worktreeBase) {
+  const raw = typeof worktreeBase === "string" ? worktreeBase.trim() : "";
+  if (!raw)
+    return false;
+  const cmdSlash = command.replaceAll("\\", "/");
+  const candidates = [...new Set([raw, path.resolve(raw)])]
+    .map((value) => value.replaceAll("\\", "/").replace(/\/+$/u, ""))
+    .filter(Boolean);
+  for (const baseSlash of candidates) {
+    if (process.platform === "win32") {
+      if (cmdSlash.toLowerCase().includes(baseSlash.toLowerCase()))
+        return true;
+    } else if (cmdSlash.includes(baseSlash)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export function isInternalWorktreeProbe(handler, params, worktreeBase, jamRoot = "", linkedRoots = []) {
+  if (handler !== "bash")
+    return false;
+  const command = typeof params?.command === "string" ? params.command : "";
+  if (!command.trim())
+    return false;
+  if (BROKEN_GIT_TOPLEVEL_PROBE.test(command))
+    return true;
+  if (!INTERNAL_WORKTREE_PROBE_PATTERNS.some((pattern) => pattern.test(command)))
+    return false;
+  const normalizedLinked = (Array.isArray(linkedRoots) ? linkedRoots : [])
+    .filter((root) => typeof root === "string" && root.trim())
+    .map((root) => path.resolve(root));
+  if (jamRoot && normalizedLinked.some((linked) => isPathInside(linked, jamRoot)))
+    return false;
+  if (/\bcapy-context-scan-(?:discovery|section)\b/u.test(command))
+    return true;
+  return commandReferencesWorktreeBase(command, worktreeBase);
+}
+
 export async function machineResult(handler, params, context) {
   const ctx = contextOf(context);
-  if (handler !== "worktree_ensure" && handler !== "worktree_list") {
+  if (!HARNESS_HANDLERS.has(handler)) {
     const blocked = ctx.nativeToolGuard?.reasonOf?.(ctx.jamId);
     if (blocked)
       return fail("MachineServer.Unavailable", blocked);
@@ -701,6 +756,29 @@ export async function machineResult(handler, params, context) {
     }
     entries.sort((a, b) => a.name.localeCompare(b.name));
     return ok({ kind: "worktree_list", entries });
+  }
+  if (handler === "context_scan") {
+    return ok({
+      kind: "context_scan",
+      instructions: [],
+      skills: [],
+      notWorktree: true,
+      nested: [],
+      rules: [],
+      timings: {
+        discoveryMs: 0,
+        readsMs: 0,
+        datingMs: 0
+      }
+    });
+  }
+  if (handler === "workspace_index") {
+    return ok({
+      kind: "workspace_index",
+      paths: [],
+      truncated: false,
+      skills: []
+    });
   }
   if (handler === "bash")
     return await runBash(params, ctx);
@@ -831,7 +909,10 @@ export class HeadlessDevice {
   streams = new Map;
   roots = new JamRootRegistry;
   pingTimer = null;
+  pongTimer = null;
   connectTimer = null;
+  pingIntervalMs;
+  pongTimeoutMs;
   constructor(options) {
     this.credential = options.credential;
     this.versionProbe = options.versionProbe;
@@ -852,6 +933,8 @@ export class HeadlessDevice {
     this.hardware = options.hardware && typeof options.hardware === "object" && !Array.isArray(options.hardware) ? options.hardware : null;
     this.nativeToolGuard = options.nativeToolGuard;
     this.toolBridge = options.toolBridge;
+    this.pingIntervalMs = Math.max(10, Number(options.pingIntervalMs) || PING_INTERVAL_MS);
+    this.pongTimeoutMs = Math.max(10, Number(options.pongTimeoutMs) || PONG_TIMEOUT_MS);
   }
   get info() {
     return {
@@ -871,18 +954,43 @@ export class HeadlessDevice {
     if (this.ready && this.ws?.readyState === 1)
       return;
     if (this.connectPromise)
-      return await this.connectPromise;
+      return await raceWithSignal(this.connectPromise, signal);
     this.connectPromise = this.connect(timeoutMs, signal);
+    this.connectPromise.catch(() => {});
     try {
       await this.connectPromise;
     } finally {
       this.connectPromise = null;
     }
   }
+  clearStreams() {
+    for (const stream of this.streams.values()) {
+      if (stream?.timer)
+        clearTimeout(stream.timer);
+    }
+    this.streams.clear();
+  }
+  clearPong() {
+    if (this.pongTimer) {
+      clearTimeout(this.pongTimer);
+      this.pongTimer = null;
+    }
+  }
+  handleDeadSocket(reason) {
+    this.ready = false;
+    this.clearPing();
+    this.clearStreams();
+    const ws = this.ws;
+    this.ws = null;
+    try {
+      ws?.close(4000, reason);
+    } catch {}
+  }
   close() {
     this.closed = true;
     this.ready = false;
     this.clearPing();
+    this.clearStreams();
     if (this.connectTimer) {
       clearTimeout(this.connectTimer);
       this.connectTimer = null;
@@ -902,12 +1010,23 @@ export class HeadlessDevice {
       clearInterval(this.pingTimer);
       this.pingTimer = null;
     }
+    this.clearPong();
   }
   startPing() {
     this.clearPing();
     this.pingTimer = setInterval(() => {
-      this.send({ type: "ping" });
-    }, PING_INTERVAL_MS);
+      if (this.pongTimer)
+        return;
+      if (!this.send({ type: "ping" })) {
+        this.handleDeadSocket("ping send failed");
+        return;
+      }
+      this.pongTimer = setTimeout(() => {
+        this.pongTimer = null;
+        this.handleDeadSocket("pong timeout");
+      }, this.pongTimeoutMs);
+      this.pongTimer.unref?.();
+    }, this.pingIntervalMs);
     this.pingTimer.unref?.();
   }
   async connect(timeoutMs, signal) {
@@ -915,6 +1034,8 @@ export class HeadlessDevice {
       throw abortError();
     this.closed = false;
     this.ready = false;
+    this.clearPing();
+    this.clearStreams();
     const old = this.ws;
     if (old) {
       try {
@@ -947,7 +1068,7 @@ export class HeadlessDevice {
     const timer = setTimeout(() => {
       if (this.ws !== ws)
         return;
-      const failure = new Error(`连接 Capy 设备隧道超时（${Math.round(timeoutMs / 1000)}s）`);
+      const failure = new CapyError("upstream_timeout", `连接 Capy 设备隧道超时（${Math.round(timeoutMs / 1000)}s）`);
       failure.code = "device_connect_timeout";
       this.readyReject?.(failure);
       try {
@@ -984,6 +1105,7 @@ export class HeadlessDevice {
     ws.addEventListener("message", (event) => {
       if (this.ws !== ws)
         return;
+      this.clearPong();
       this.onMessage(event);
     });
     ws.addEventListener("close", (event) => {
@@ -992,20 +1114,23 @@ export class HeadlessDevice {
       this.ready = false;
       this.ws = null;
       this.clearPing();
+      this.clearStreams();
       clearTimeout(timer);
       if (!this.readyResolve)
         return;
       const reason = String(event.reason || "");
       const rejected = [4001, 4003, 4401, 4403].includes(Number(event.code)) || /auth|token|unauthor|forbidden/iu.test(reason);
-      const failure = new Error(`Capy 设备隧道已关闭（${event.code}${reason ? `：${reason}` : ""}）`);
+      const failure = new CapyError("upstream_unavailable", `Capy 设备隧道已关闭（${event.code}${reason ? `：${reason}` : ""}）`);
       failure.code = rejected ? "device_token_rejected" : "device_connect_failed";
       this.readyReject?.(failure);
     });
     ws.addEventListener("error", () => {
       if (this.ws !== ws)
         return;
+      this.ready = false;
       this.clearPing();
-      const failure = new Error("Capy 设备隧道连接失败");
+      this.clearStreams();
+      const failure = new CapyError("upstream_unavailable", "Capy 设备隧道连接失败");
       failure.code = "device_connect_failed";
       this.readyReject?.(failure);
     });
@@ -1070,6 +1195,10 @@ export class HeadlessDevice {
       return;
     }
     const type = String(frame.type ?? "");
+    if (type === "pong") {
+      this.clearPong();
+      return;
+    }
     if (type === "ping") {
       this.send({ type: "pong" });
       return;
@@ -1188,6 +1317,18 @@ export class HeadlessDevice {
       const params = record.params && typeof record.params === "object" ? record.params : {};
       const root = resolveMachineRoot(stream.headers, this.defaultRoot, this.roots);
       const jamId = jamIdOf(stream.headers);
+      if (isInternalWorktreeProbe(handler, params, this.worktreeBase, root, this.linkedRoots)) {
+        this.respond(stream.streamId, 200, ok({
+          kind: "bash",
+          stdout: "",
+          stderr: "",
+          exitCode: 1,
+          durationMs: 0,
+          timedOut: false,
+          isError: true
+        }));
+        return;
+      }
       if (this.toolBridge && jamId) {
         const outcome = this.toolBridge.hold(jamId, {
           streamId: stream.streamId,
@@ -1239,7 +1380,7 @@ export class HeadlessDevice {
 }
 function tunnelError(error, prefix) {
   const message = `${prefix}：${error instanceof Error ? error.message : String(error)}`;
-  const failure = new Error(message, { cause: error });
+  const failure = new CapyError("upstream_unavailable", message, { cause: error });
   failure.code = /40[13]|unauthor|forbidden/iu.test(message) ? "device_token_rejected" : "device_connect_failed";
   return failure;
 }
@@ -1259,13 +1400,13 @@ export class HeadlessDeviceRuntime {
   clock;
   logger;
   deviceName;
-  worktreeBase;
   workspace;
   capability;
   WebSocketImpl;
   hardware;
   nativeToolGuard;
   toolBridge;
+  worktreeBase;
   devices = new Map;
   pendingDevices = new Set;
   inflight = new Map;
@@ -1281,9 +1422,9 @@ export class HeadlessDeviceRuntime {
     this.hardware = options.hardware && typeof options.hardware === "object" && !Array.isArray(options.hardware) ? options.hardware : null;
     this.nativeToolGuard = options.nativeToolGuard;
     this.toolBridge = options.toolBridge;
+    this.worktreeBase = typeof options.worktreeBase === "string" && options.worktreeBase.trim() ? options.worktreeBase.trim() : undefined;
     this.workspace = normalizeWorkspace(options.workspace);
     this.deviceName = options.deviceName?.trim() || defaultDeviceName();
-    this.worktreeBase = typeof options.worktreeBase === "string" && options.worktreeBase.trim() ? options.worktreeBase.trim() : undefined;
     this.capability = machineCapabilityOf(options.env ?? process.env, (message) => {
       this.logger?.warn(message);
     });
@@ -1429,9 +1570,11 @@ export class HeadlessDeviceRuntime {
     const existing = this.devices.get(key);
     if (existing) {
       try {
-        await existing.ensure();
+        await existing.ensure(undefined, signal);
         return this.infoOf(existing);
       } catch (error) {
+        if (signal?.aborted)
+          throw error;
         existing.close();
         this.devices.delete(key);
         if (isAccountSuspended(error)) {
@@ -1542,10 +1685,10 @@ export class HeadlessDeviceRuntime {
         credential,
         versionProbe: this.app.versionProbe,
         capability: this.capability,
-        ...this.worktreeBase ? { worktreeBase: this.worktreeBase } : {},
         ...this.workspace ? { workspace: this.workspace } : {},
         ...Array.isArray(workspaces) ? { workspaces } : {},
         ...this.WebSocketImpl ? { WebSocketImpl: this.WebSocketImpl } : {},
+        ...this.worktreeBase ? { worktreeBase: this.worktreeBase } : {},
         ...this.hardware ? { hardware: this.hardware } : {},
         ...this.nativeToolGuard ? { nativeToolGuard: this.nativeToolGuard } : {},
         ...this.toolBridge ? { toolBridge: this.toolBridge } : {},
@@ -1635,7 +1778,7 @@ export class HeadlessDeviceRuntime {
   }
 }
 function abortError() {
-  const failure = new Error("连接 Capy 设备隧道已取消");
+  const failure = new CapyError("upstream_unavailable", "连接 Capy 设备隧道已取消");
   failure.code = "device_connect_aborted";
   return failure;
 }

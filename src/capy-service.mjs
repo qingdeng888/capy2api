@@ -261,7 +261,9 @@ export async function accountDetail(acc) {
   let usageWindows = null;
   let usageError = '';
   try {
-    const snapshot = await rt.catalog.load(acc.apiKey);
+    let session;
+    try { session = sessionOfAccount(acc); } catch {}
+    const snapshot = await rt.catalog.load(acc.apiKey, undefined, session);
     models = snapshot.models?.length || 0;
   } catch {}
   try {

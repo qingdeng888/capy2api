@@ -9,6 +9,7 @@ const PONG_TIMEOUT_MS = 10000;
 const SETTLE_MS = 1500;
 const AUTH_RENEW_FALLBACK_MS = 45000;
 const UNAVAILABLE_BACKOFF_MS = 60000;
+export const DEFAULT_REALTIME_IDLE_MS = 90000;
 
 export class RealtimeUnavailableError extends Error {
   constructor(message, options = {}) {
@@ -59,6 +60,8 @@ function mapProviderError(event) {
     mapped = mapUpstream(401, body, message);
   else if (/forbidden/iu.test(code))
     mapped = mapUpstream(403, body, message);
+  else if (/ads[_-]?(?:required|blocked|limit|gate)/iu.test(code) || /ads pay for this free model/iu.test(message))
+    mapped = new CapyError("upstream_error", message, { status: 403, detail: code || "ads_required" });
   else if (/quota|credit/iu.test(code))
     mapped = mapUpstream(402, body, message);
   else if (/model/iu.test(code))
@@ -202,7 +205,9 @@ export class RealtimeClient {
   pongTimeoutMs;
   settleMs;
   nativeToolSettleMs;
+  idleTimeoutMs;
   unavailableUntil = 0;
+  unavailableByAccount = new Map();
   constructor(options = {}) {
     this.WebSocketImpl = options.WebSocketImpl ?? globalThis.WebSocket;
     this.url = options.url ?? CAPY_REALTIME;
@@ -211,24 +216,46 @@ export class RealtimeClient {
     this.pongTimeoutMs = Math.max(100, options.pongTimeoutMs ?? PONG_TIMEOUT_MS);
     this.settleMs = Math.max(1, options.settleMs ?? SETTLE_MS);
     this.nativeToolSettleMs = Math.max(1, options.nativeToolSettleMs ?? 30000);
+    this.idleTimeoutMs = Math.max(1, options.idleTimeoutMs ?? DEFAULT_REALTIME_IDLE_MS);
   }
 
-  isAvailable() {
-    return Date.now() >= this.unavailableUntil;
+  isAvailable(accountKey = "") {
+    const now = Date.now();
+    if (now < this.unavailableUntil)
+      return false;
+    const key = typeof accountKey === "string" ? accountKey.trim() : "";
+    if (!key)
+      return true;
+    const until = this.unavailableByAccount.get(key) ?? 0;
+    if (now >= until) {
+      if (until > 0)
+        this.unavailableByAccount.delete(key);
+      return true;
+    }
+    return false;
+  }
+
+  clearUnavailable(accountKey = "") {
+    const key = typeof accountKey === "string" ? accountKey.trim() : "";
+    if (key)
+      this.unavailableByAccount.delete(key);
+    else
+      this.unavailableUntil = 0;
   }
 
   async* stream(options) {
     const { token, refreshToken, jamId, signal, onSubscribed } = options;
+    const accountKey = typeof options.accountKey === "string" ? options.accountKey.trim() : "";
     const scopes = Array.isArray(options.scopes)
       ? [...new Set(options.scopes.filter((scope) => typeof scope === "string" && scope.trim()).map((scope) => scope.trim()))]
       : [];
     if (scopes.length === 0)
       scopes.push(`jam:${jamId}`);
-    if (!this.isAvailable())
+    if (!this.isAvailable(accountKey))
       throw new RealtimeUnavailableError("Capy 实时连接暂时不可用");
     const Impl = this.WebSocketImpl;
     if (typeof Impl !== "function") {
-      this.noteUnavailable();
+      this.noteUnavailable("");
       throw new RealtimeUnavailableError("当前运行时没有 WebSocket");
     }
     let ws;
@@ -240,7 +267,7 @@ export class RealtimeClient {
         }
       });
     } catch (error) {
-      this.noteUnavailable();
+      this.noteUnavailable(accountKey);
       throw new RealtimeUnavailableError("连接 Capy 实时通道失败", { cause: error });
     }
     ws.binaryType = "arraybuffer";
@@ -254,6 +281,8 @@ export class RealtimeClient {
     let emittedText = "";
     let finalMessageSeen = false;
     let nativeToolPending = false;
+    let reasoningEmittedInTurn = false;
+    let needsReasoningSeparator = false;
     const messageInputs = new Map();
     let settled = false;
     let lastToken = token;
@@ -262,6 +291,7 @@ export class RealtimeClient {
     let pongTimer = null;
     let authTimer = null;
     let settleTimer = null;
+    let idleTimer = null;
     let abortListener = null;
 
     const cleanup = () => {
@@ -284,6 +314,10 @@ export class RealtimeClient {
       if (settleTimer !== null) {
         clearTimeout(settleTimer);
         settleTimer = null;
+      }
+      if (idleTimer !== null) {
+        clearTimeout(idleTimer);
+        idleTimer = null;
       }
       if (abortListener && signal) {
         signal.removeEventListener("abort", abortListener);
@@ -329,6 +363,12 @@ export class RealtimeClient {
       closed = true;
       cleanup();
       closeSocket();
+      if (pendingResolve) {
+        const resolve = pendingResolve;
+        pendingResolve = null;
+        pendingReject = null;
+        resolve({ value: undefined, done: true });
+      }
     };
     const next = () => {
       if (queue.length > 0) {
@@ -353,6 +393,22 @@ export class RealtimeClient {
       } catch {
         return false;
       }
+    };
+    const resetIdleTimer = () => {
+      if (idleTimer !== null) {
+        clearTimeout(idleTimer);
+        idleTimer = null;
+      }
+      if (closed)
+        return;
+      idleTimer = setTimeout(() => {
+        idleTimer = null;
+        if (closed)
+          return;
+        fail(new CapyError("upstream_timeout", `Capy 实时流超过 ${Math.round(this.idleTimeoutMs / 1000)}s 没有数据，已断开`));
+        closeSocket();
+      }, this.idleTimeoutMs);
+      idleTimer.unref?.();
     };
     const clearSettle = () => {
       if (settleTimer !== null) {
@@ -409,7 +465,7 @@ export class RealtimeClient {
           pongTimer = null;
           if (closed)
             return;
-          this.noteUnavailable();
+          this.noteUnavailable(accountKey);
           fail(new RealtimeUnavailableError("Capy 实时连接心跳超时"));
           closeSocket();
         }, this.pongTimeoutMs);
@@ -422,7 +478,7 @@ export class RealtimeClient {
         return;
       emittedText += text;
       emitted = true;
-      this.unavailableUntil = 0;
+      this.clearUnavailable(accountKey);
       push({ type: "delta", text });
     };
     const emitFinalText = (text) => {
@@ -436,7 +492,7 @@ export class RealtimeClient {
           return;
         emittedText = text;
         emitted = true;
-        this.unavailableUntil = 0;
+        this.clearUnavailable(accountKey);
         push({ type: "delta", text: suffix });
         return;
       }
@@ -444,14 +500,17 @@ export class RealtimeClient {
         return;
       emittedText = text;
       emitted = true;
-      this.unavailableUntil = 0;
+      this.clearUnavailable(accountKey);
       push({ type: "delta", text });
     };
     const emitReasoning = (text) => {
       if (!text || finalMessageSeen)
         return;
-      this.unavailableUntil = 0;
-      push({ type: "reasoning", text });
+      this.clearUnavailable(accountKey);
+      const out = needsReasoningSeparator && !text.startsWith("\n") ? `\n\n${text}` : text;
+      needsReasoningSeparator = false;
+      reasoningEmittedInTurn = true;
+      push({ type: "reasoning", text: out });
     };
     const handleDelta = (delta) => {
       if (!delta || typeof delta !== "object" || Array.isArray(delta))
@@ -463,14 +522,17 @@ export class RealtimeClient {
         if (!event || typeof event !== "object" || Array.isArray(event))
           return;
         if (event.type === "text-delta" && typeof event.text === "string" && event.text) {
+          resetIdleTimer();
           emitDelta(event.text);
           return;
         }
         if (event.type === "reasoning-delta" && typeof event.text === "string" && event.text) {
+          resetIdleTimer();
           emitReasoning(event.text);
           return;
         }
         if (event.type === "tool-input-start") {
+          resetIdleTimer();
           if (event.name === "message_user") {
             messageInputs.set(String(event.id ?? ""), "");
             return;
@@ -480,6 +542,7 @@ export class RealtimeClient {
           return;
         }
         if (event.type === "tool-input-delta" && (event.name === "message_user" || messageInputs.has(String(event.id ?? "")))) {
+          resetIdleTimer();
           const id = String(event.id ?? "");
           const next = `${messageInputs.get(id) ?? ""}${typeof event.text === "string" ? event.text : ""}`;
           messageInputs.set(id, next);
@@ -490,7 +553,12 @@ export class RealtimeClient {
           }
           return;
         }
+        if (event.type === "tool-input-delta") {
+          resetIdleTimer();
+          return;
+        }
         if (event.type === "tool-call") {
+          resetIdleTimer();
           if (event.name === "message_user") {
             messageInputs.delete(String(event.id ?? ""));
             const input = messageUserInput(event.input);
@@ -516,13 +584,18 @@ export class RealtimeClient {
       }
       if (type === "run-end") {
         clearSettle();
-        const status = typeof delta.status === "string" ? delta.status : "";
-        if (status === "failed") {
+        const status = typeof delta.status === "string" ? delta.status.toLowerCase() : "";
+        if (status === "failed" || status === "waiting") {
           push({ type: "failed" });
           finish();
           return;
         }
-        if (status === "done" || status === "idle") {
+        if (status === "aborted" || status === "cancelled" || status === "interrupted") {
+          push({ type: "error", error: new CapyError("upstream_unavailable", "Capy 线程被中止") });
+          finish();
+          return;
+        }
+        if (status === "done" || status === "idle" || status === "") {
           finish({ type: "done" });
           return;
         }
@@ -545,8 +618,14 @@ export class RealtimeClient {
         }
         return;
       }
-      if (type === "turn-start" || type === "run-start") {
-        nativeToolPending = false;
+      if (type === "turn-start" || type === "run-start" || type === "compaction-start") {
+        resetIdleTimer();
+        if (type === "turn-start" && reasoningEmittedInTurn) {
+          needsReasoningSeparator = true;
+          reasoningEmittedInTurn = false;
+        }
+        if (type !== "compaction-start")
+          nativeToolPending = false;
         clearSettle();
       }
     };
@@ -569,7 +648,8 @@ export class RealtimeClient {
       }
       if (type === "subscribed") {
         subscribed = true;
-        this.unavailableUntil = 0;
+        this.clearUnavailable(accountKey);
+        resetIdleTimer();
         try {
           onSubscribed?.();
         } catch {}
@@ -602,6 +682,7 @@ export class RealtimeClient {
       });
       startHeartbeat();
       scheduleAuth(token);
+      resetIdleTimer();
     });
     ws.addEventListener("message", (event) => {
       if (closed)
@@ -619,7 +700,8 @@ export class RealtimeClient {
         return;
       }
       const authFailure = [4001, 4003, 4401, 4403].includes(code) || /auth|token|unauthor|forbidden/iu.test(reason);
-      this.noteUnavailable();
+      if (!authFailure)
+        this.noteUnavailable(accountKey);
       fail(new RealtimeUnavailableError(
         authFailure ? "Capy 实时连接认证失败" : `Capy 实时连接已关闭（${code}${reason ? `：${reason}` : ""}）`,
         { code: authFailure ? "realtime_auth_failed" : "realtime_closed" }
@@ -628,14 +710,14 @@ export class RealtimeClient {
     ws.addEventListener("error", () => {
       if (closed)
         return;
-      this.noteUnavailable();
+      this.noteUnavailable(accountKey);
       fail(new RealtimeUnavailableError("Capy 实时连接失败"));
     });
     connectTimer = setTimeout(() => {
       connectTimer = null;
       if (closed || opened)
         return;
-      this.noteUnavailable();
+      this.noteUnavailable(accountKey);
       fail(new RealtimeUnavailableError("连接 Capy 实时通道超时"));
       closeSocket();
     }, this.connectTimeoutMs);
@@ -670,7 +752,18 @@ export class RealtimeClient {
     }
   }
 
-  noteUnavailable() {
-    this.unavailableUntil = Date.now() + UNAVAILABLE_BACKOFF_MS;
+  noteUnavailable(accountKey = "") {
+    const until = Date.now() + UNAVAILABLE_BACKOFF_MS;
+    const key = typeof accountKey === "string" ? accountKey.trim() : "";
+    if (key) {
+      this.unavailableByAccount.set(key, until);
+      if (this.unavailableByAccount.size > 128) {
+        const oldest = this.unavailableByAccount.keys().next().value;
+        if (oldest !== undefined)
+          this.unavailableByAccount.delete(oldest);
+      }
+    } else {
+      this.unavailableUntil = until;
+    }
   }
 }

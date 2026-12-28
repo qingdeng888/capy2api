@@ -345,19 +345,52 @@ function patchPaths(patchText) {
   return { added, modified, deleted, moved };
 }
 
+const BASH_EXIT_CODE_LINE = /^\s*(?:Process exited with code|Exit code:|Command exited with status)\s+(-?\d+)\b/iu;
+
+function parseBashExitCode(text) {
+  const match = BASH_EXIT_CODE_LINE.exec(text);
+  if (match) {
+    const code = Number.parseInt(match[1], 10);
+    if (Number.isInteger(code))
+      return code;
+  }
+  const trimmed = text.trimStart();
+  if (trimmed.startsWith("{") && trimmed.endsWith("}")) {
+    try {
+      const parsed = JSON.parse(trimmed);
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        const candidates = [
+          parsed.exit_code,
+          parsed.exitCode,
+          parsed.metadata?.exit_code,
+          parsed.metadata?.exitCode
+        ];
+        for (const value of candidates) {
+          if (typeof value === "number" && Number.isInteger(value))
+            return value;
+        }
+      }
+    } catch {}
+  }
+  return null;
+}
+
 export function shapeClientResult(handler, params, content, isError = false) {
   const text = typeof content === "string" ? content : content == null ? "" : String(content);
   const error = isError === true;
   const args = params && typeof params === "object" && !Array.isArray(params) ? params : {};
   if (handler === "bash" || handler === "shell") {
+    const parsedExitCode = error ? null : parseBashExitCode(text);
+    const failed = error || (parsedExitCode !== null && parsedExitCode !== 0);
+    const exitCode = error ? 1 : (parsedExitCode ?? 0);
     return {
       kind: "bash",
       stdout: text,
-      stderr: error ? text : "",
-      exitCode: error ? 1 : 0,
+      stderr: failed ? text : "",
+      exitCode,
       durationMs: 0,
       timedOut: false,
-      isError: error
+      isError: failed
     };
   }
   if (handler === "read") {
@@ -499,8 +532,21 @@ export class ToolBridgeHub {
     if (!context || !session)
       return;
     const events = context.pendingEvents.splice(0);
-    for (const event of events)
+    for (const event of events) {
+      if (event?.type === "held_tool" && Array.isArray(event.calls)) {
+        const active = event.calls.filter((call) => !call?.id || context.pending.has(call.id));
+        if (active.length === 0)
+          continue;
+        session.push({ ...event, calls: active });
+        continue;
+      }
       session.push(event);
+    }
+  }
+  clearPendingEvents(jamId) {
+    const context = this.contexts.get(jamId);
+    if (context)
+      context.pendingEvents.length = 0;
   }
   emitHeld(context, event) {
     if (!context)
@@ -598,6 +644,14 @@ export class ToolBridgeHub {
     pending.settled = true;
     const context = this.contexts.get(pending.jamId);
     context?.pending.delete(pending.callId);
+    if (context) {
+      context.roundCalls = context.roundCalls.filter((entry) => entry.callId !== pending.callId);
+      context.pendingEvents = context.pendingEvents
+        .map((event) => event?.type === "held_tool" && Array.isArray(event.calls)
+          ? { ...event, calls: event.calls.filter((call) => call?.id !== pending.callId) }
+          : event)
+        .filter((event) => event?.type !== "held_tool" || (Array.isArray(event.calls) && event.calls.length > 0));
+    }
     if (context && context.pending.size === 0 && context.toolTimer) {
       clearTimeout(context.toolTimer);
       context.toolTimer = null;
@@ -691,8 +745,6 @@ export class ToolBridgeHub {
     if (existing && !existing.closed && !existing.queue.closed)
       return existing;
     if (existing) {
-      // The underlying realtime stream ended (pump closed the queue) but the
-      // session object was never torn down; drop it and open a fresh one.
       try {
         existing.close();
       } catch {}
@@ -702,7 +754,8 @@ export class ToolBridgeHub {
       jamId,
       realtime: options.realtime,
       token: options.token,
-      refreshToken: options.refreshToken
+      refreshToken: options.refreshToken,
+      accountKey: options.accountKey ?? ""
     });
     this.sessions.set(jamId, session);
     session.start();

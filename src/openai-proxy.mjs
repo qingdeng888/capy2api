@@ -144,16 +144,34 @@ function errorForPool(message, poolMsg) {
   return { error: { message, type: 'api_error', code: 'no_available_account', pool: poolMsg } };
 }
 
-async function resolveModelForAccount(rt, requestedModel, signal) {
+async function resolveModelForAccount(rt, requestedModel, signal, session) {
   let snapshot;
   try {
-    snapshot = await rt.catalog.load(rt.acc.apiKey, signal);
+    snapshot = await rt.catalog.load(rt.acc.apiKey, signal, session);
   } catch (e) {
     if (isAuthError(e)) throw e;
     snapshot = { models: (FALLBACK_MODELS || []).map((m) => ({ ...m, vendor: m.id.split('/')[0], free: false, capabilities: {} })) };
   }
-  const models = snapshot.models || [];
-  const modelId = resolveModelId(requestedModel, models);
+  let models = snapshot.models || [];
+  let modelId;
+  try {
+    modelId = resolveModelId(requestedModel, models);
+  } catch (e) {
+    // A just-released model may be missing from a degraded catalog; force one
+    // refresh before giving up.
+    if (e && e.kind === 'model_not_found') {
+      try {
+        snapshot = await rt.catalog.load(rt.acc.apiKey, signal, session, { forceRefresh: true });
+        models = snapshot.models || [];
+        modelId = resolveModelId(requestedModel, models);
+      } catch (refreshError) {
+        if (isAuthError(refreshError)) throw refreshError;
+        throw e;
+      }
+    } else {
+      throw e;
+    }
+  }
   const model = models.find((m) => m.id === modelId);
   return { modelId, model, snapshot };
 }
@@ -297,7 +315,7 @@ async function prepareRequest(ctx, acc, body, isResponses, req, signal) {
   const messages = sanitizeMessageUserMessages(requestBody.messages);
   const promptTokens = estimateTokensOfMessages(messages);
   const requestedModel = typeof requestBody.model === 'string' ? requestBody.model.trim() : '';
-  const { modelId, model, snapshot } = await resolveModelForAccount(rt, requestedModel, signal);
+  const { modelId, model, snapshot } = await resolveModelForAccount(rt, requestedModel, signal, session);
   const reasoningMode = reasoningModeOf(requestBody, model);
   const fetchImpl = fetchForAccount(acc);
   const attachmentFetch = createGuardedFetch(fetchImpl, {
@@ -419,7 +437,11 @@ async function validateKey(req, res) {
 
 async function fetchModelsForAccount(acc) {
   const rt = getRuntime(acc);
-  const snapshot = await rt.catalog.load(acc.apiKey);
+  let session;
+  try {
+    session = await rt.getSession(undefined);
+  } catch {}
+  const snapshot = await rt.catalog.load(acc.apiKey, undefined, session);
   return snapshot.models || [];
 }
 

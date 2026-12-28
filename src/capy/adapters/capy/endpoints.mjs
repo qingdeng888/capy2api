@@ -3,6 +3,10 @@ import { desktopSecChUa, desktopUserAgent, FALLBACK_DESKTOP_VERSION, UA } from "
 
 export const CAPY_ORIGIN = (process.env.CAPY2API_CAPY_ORIGIN || "https://capy.ai").replace(/\/+$/u, "");
 export const CAPY_SIGN_IN_URL = `${CAPY_ORIGIN}/sign-in`;
+export function threadUrl(jamId) {
+  const id = String(jamId ?? "").trim();
+  return id ? `${CAPY_ORIGIN}/thread/${encodeURIComponent(id)}` : CAPY_ORIGIN;
+}
 export const CAPY_FAPI = (process.env.CAPY2API_CLERK_ORIGIN || "https://clerk.capy.ai").replace(/\/+$/u, "");
 export const CAPY_APP = (process.env.CAPY2API_APP_ORIGIN || "https://api.capy.ai").replace(/\/+$/u, "") + "/app";
 export const CAPY_PUBLIC = (process.env.CAPY2API_APP_ORIGIN || "https://api.capy.ai").replace(/\/+$/u, "") + "/api/v1";

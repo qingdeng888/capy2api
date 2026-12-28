@@ -208,7 +208,15 @@ export function createRuntime(acc) {
   });
   const device = new DeviceUseCase(runtimeDevice);
   const login = new LoginUseCase({ app, sources: new CapyLoginSources(accountLogger(acc)) });
-  const catalog = new CatalogUseCase({ publicPort: publicApi, fallback: FALLBACK_MODELS, toolsEnabled: true, cache });
+  const catalog = new CatalogUseCase({
+    publicPort: publicApi,
+    appPort: app,
+    getJwt: (s, signal) => chat.sessionJwt(s, signal),
+    fallback: FALLBACK_MODELS,
+    toolsEnabled: true,
+    cache,
+    logger,
+  });
   const usageCase = new UsageUseCase({ publicApi, cache });
   const tools = new PromptToolBridge();
   const workspaceResolver = new WorkspaceResolver({ app, clock });
@@ -219,6 +227,7 @@ export function createRuntime(acc) {
     device,
     ids,
     clock,
+    logger,
     tools,
     toolsEnabled: true,
     nativeToolGuard,

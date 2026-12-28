@@ -640,7 +640,9 @@ route('GET', '/admin/api/models', async (req, res) => {
     const acc = pool.pickAccount(new Set());
     if (!acc) return fail(res, 400, '账号池为空，请先添加账号');
     const rt = getRuntime(acc);
-    const snapshot = await rt.catalog.load(acc.apiKey);
+    let session;
+    try { session = await rt.getSession(undefined); } catch {}
+    const snapshot = await rt.catalog.load(acc.apiKey, undefined, session);
     ok(res, (snapshot.models || []).map((m) => ({
       id: m.id,
       owned_by: m.vendor || (m.id.split('/')[0] || 'capy'),
