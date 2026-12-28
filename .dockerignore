@@ -1,0 +1,13 @@
+node_modules
+npm-debug.log
+.git
+.gitignore
+ref
+data
+logs
+test
+*.log
+.env
+.env.*
+.DS_Store
+Thumbs.db

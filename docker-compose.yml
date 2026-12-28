@@ -1,0 +1,13 @@
+services:
+  capy2api:
+    image: ghcr.io/qingdeng888/capy2api:latest
+    container_name: capy2api
+    restart: unless-stopped
+    ports:
+      - "${CAPY2API_PORT:-8791}:8791"
+    environment:
+      CAPY2API_ADMIN_PASSWORD: ${CAPY2API_ADMIN_PASSWORD:?请设置后台密码}
+      CAPY2API_PORT: 8791
+      TZ: ${TZ:-Asia/Shanghai}
+    volumes:
+      - ./data:/data
