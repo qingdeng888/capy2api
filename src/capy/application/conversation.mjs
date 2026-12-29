@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { textOfContent } from "../domain/chat.mjs";
 
-export const DEFAULT_THREAD_TTL_MS = 30 * 60_000;
+export const DEFAULT_THREAD_TTL_MS = 2 * 60 * 60_000;
 export const DEFAULT_THREAD_MAX = 256;
 
 function clean(value) {

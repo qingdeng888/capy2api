@@ -11,6 +11,7 @@ import * as openai from './src/openai-proxy.mjs';
 import * as proxyPool from './src/proxy-pool.mjs';
 import * as balance from './src/capy-service.mjs';
 import { closeAllRuntimes, logger } from './src/capy-runtime.mjs';
+import { startThreadJanitor, stopThreadJanitor } from './src/thread-janitor.mjs';
 
 function redirect(res, to) {
   res.writeHead(302, { Location: to, 'Content-Length': 0 });
@@ -114,12 +115,14 @@ function banner() {
 
 store.load();
 server.listen(cfg.PORT, cfg.HOST, () => banner());
+startThreadJanitor();
 const balanceTimer = setInterval(backgroundBalanceRefresh, cfg.USAGE_AUTO_REFRESH_MS || 5 * 60 * 1000);
 balanceTimer.unref?.();
 setTimeout(backgroundBalanceRefresh, 30_000).unref?.();
 
 function shutdown(signal) {
   log(`收到 ${signal}，正在退出…`);
+  stopThreadJanitor();
   clearInterval(balanceTimer);
   closeAllRuntimes();
   store.flush();

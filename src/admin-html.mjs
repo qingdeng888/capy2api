@@ -207,6 +207,7 @@ export function adminPage() {
       <button class="btn sm danger" id="acc-delete-selected" onclick="deleteSelectedAccounts()" disabled>删除选中</button>
       <button class="btn sm" onclick="refreshAll()">全部刷新</button>
       <button class="btn sm" onclick="refreshAllBalances(this)">刷新余额</button>
+      <button class="btn sm danger" onclick="clearAllThreads(this)">清除上游所有 Threads</button>
       <button class="btn sm primary" onclick="go('import')">添加账号</button>
       <button class="btn sm" onclick="location.href='/admin/api/accounts/export'">导出全部</button>
       <button class="btn sm danger" onclick="deleteAllAccounts()">清空账号池</button>
@@ -798,6 +799,7 @@ async function loadAccounts(){
           '<button class="btn sm" onclick="toggleAcc(\\''+a.id+'\\','+(st==='disabled'?'true':'false')+')">'+(st==='disabled'?'启用':'停用')+'</button>'+
           '<button class="btn sm" onclick="editAccountProxy(\\''+a.id+'\\')">代理</button>'+
           '<button class="btn sm" onclick="resetAcc(\\''+a.id+'\\')">清计数</button>'+
+          '<button class="btn sm danger" onclick="clearThreadsAcc(\\''+a.id+'\\',this)">清线程</button>'+
           '<button class="btn sm" onclick="location.href=\\'/admin/api/accounts/export?id='+a.id+'\\'">导出</button>'+
           '<button class="btn sm danger" onclick="delAcc(\\''+a.id+'\\',\\''+esc(a.name).replace(/'/g,'')+'\\')">删除</button>'+
         '</div></td></tr>';
@@ -880,6 +882,41 @@ function delAcc(id,name){
       closeModal();
       try{await api('accounts/delete',{id:id});toast('已删除','ok');loadAccounts()}
       catch(e){toast(e.message,'err')}
+    });
+}
+function clearThreadsAcc(id,btn){
+  var acc=(ACC_CACHE||[]).filter(function(a){return a.id===id})[0];
+  var name=acc?acc.name:id;
+  confirmDanger('清除上游线程','确定清除账号 <b>'+esc(name)+'</b> 在 Capy 上游的<b>所有线程</b>吗？'+
+    '该操作会调用 Capy 删除接口并同时清理本地绑定与工作区，正在进行的对话会中断。此操作不可撤销。',
+    function(){
+      closeModal();
+      busy(btn,async function(){
+        try{
+          var d=await api('accounts/threads/clear',{id:id});
+          var msg='已清除 '+d.deleted+' 个上游线程';
+          if(d.failed&&d.failed.length) msg+='，失败 '+d.failed.length+' 个';
+          toast(msg,d.failed&&d.failed.length?'err':'ok');
+          loadAccounts();
+        }catch(e){toast('清除线程失败: '+e.message,'err')}
+      });
+    });
+}
+function clearAllThreads(btn){
+  confirmDanger('清除上游所有 Threads','<b style="color:var(--red)">危险操作</b>:将清除账号池中<b>所有账号</b>在 Capy 上游的全部线程，'+
+    '并清理本地绑定与工作区，正在进行的对话会中断。确定继续？',
+    function(){
+      closeModal();
+      busy(btn,async function(){
+        try{
+          var d=await api('accounts/threads/clear-all',{});
+          var msg='已清除 '+d.deleted+' 个上游线程';
+          if(d.failed) msg+='，失败 '+d.failed+' 个';
+          if(d.errors&&d.errors.length) msg+='，'+d.errors.length+' 个账号出错';
+          toast(msg,d.failed||(d.errors&&d.errors.length)?'err':'ok');
+          loadAccounts();
+        }catch(e){toast('清除线程失败: '+e.message,'err')}
+      });
     });
 }
 function deleteAllAccounts(){

@@ -23,6 +23,7 @@ Capy 协议层（登录、会话换票、API Key 签发、线程/实时流、工
 | 工具调用 | OpenAI `tools` / Anthropic `tool_use` / Responses API 工具；自动嗅探 JSON 信封并桥接 Capy 原生工具 |
 | 多账号池 | 账号密码 / 验证码 / Cookie / 导入 JSON 添加；轮询 / 填充 / 随机策略；失败自动换号、429 冷却、401 自动刷新 |
 | 会话粘性 | 按 `prompt_cache_key` / 会话头 / 首条消息固定账号，保护上游前缀缓存（TTL 可配） |
+| 线程自动清理 | 每个 Session ID 绑定上游 `jam_*` 线程；空闲超过 TTL（默认 2 小时）自动调用上游删除接口并清理本地绑定 / 工作区；账号池页可一键「清除上游所有 Threads」 |
 | 代理池 | 批量导入 HTTP/HTTPS/SOCKS5/SOCKS5H；固定 / 自动 / 轮询绑定；批量测试 / 启停 / 删除 |
 | 多 API Key | 后台新增 / 改名 / 删除；每把 Key 独立 Token / 积分额度、有效期、模型白名单；`GET /v1/usage` 自查 |
 | 用量统计 | 今日 / 7 / 30 / 90 天 / 全部：请求数、成功率、Token、积分、缓存命中、首字 / 总延迟，按账号 / 模型 / Key 拆分 |
@@ -95,6 +96,9 @@ pool+http://9.9.9.9:3128
 | `CAPY2API_REALTIME` | `1` | 是否启用实时通道（线程复用 / 原生工具桥） |
 | `CAPY2API_THREAD_REUSE` | `1` | 是否复用 Capy 线程 |
 | `CAPY2API_THREAD_PERSIST` | `1` | 是否持久化线程映射到 `data/threads` |
+| `CAPY2API_THREAD_TTL_MS` | `7200000` | 线程空闲多久后自动删除上游线程（毫秒，默认 2 小时） |
+| `CAPY2API_THREAD_GC_INTERVAL_MS` | `60000` | 扫描本地过期绑定的间隔（毫秒，0 关闭） |
+| `CAPY2API_THREAD_GC_SCAN_INTERVAL_MS` | `300000` | 扫描上游超时线程的间隔（毫秒，0 关闭） |
 | `CAPY2API_MACHINE_TOOLS` | `files` | 无头设备机器工具能力 |
 | `CAPY2API_PROMPT_VARIANT` | `auto` | 提示词变体：`auto` / `minimal` |
 | `CAPY2API_DEVICE_NAME` | 自动 | 无头设备名 |
@@ -173,6 +177,7 @@ capy2api/
 │   ├── usage.mjs             # 用量统计（按日 / 小时，账号 / 模型 / Key）
 │   ├── reqlog.mjs            # 请求日志 jsonl
 │   ├── sticky.mjs            # 会话粘性
+│   ├── thread-janitor.mjs    # 上游线程自动清理 / 账号线程清除
 │   ├── selftest.mjs          # API 连通测试
 │   ├── sse.mjs / logs.mjs    # SSE 聚合、内存日志环
 │   └── capy/                 # 移植自 magpie-capy-desktop 的 Capy 协议层

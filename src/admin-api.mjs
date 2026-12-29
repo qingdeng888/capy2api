@@ -16,6 +16,7 @@ import * as proxy from './proxy-pool.mjs';
 import * as capy from './capy-service.mjs';
 import { getRuntime, invalidateRuntime, FALLBACK_MODELS } from './capy-runtime.mjs';
 import { isAuthError } from './capy/domain/errors.mjs';
+import * as threadJanitor from './thread-janitor.mjs';
 
 const routes = new Map();
 
@@ -288,6 +289,27 @@ route('POST', '/admin/api/accounts/test', async (req, res) => {
     ok(res, result);
   } catch (e) {
     fail(res, 502, e.message);
+  }
+});
+
+route('POST', '/admin/api/accounts/threads/clear', async (req, res) => {
+  const b = await body(req);
+  if (!b) return fail(res, 400, '请求体不是合法 JSON');
+  if (!b.id) return fail(res, 400, '缺少账号 id');
+  try {
+    ok(res, await threadJanitor.clearAccountThreads(String(b.id)));
+  } catch (e) {
+    fail(res, e.status || 502, e.message);
+  }
+});
+
+route('POST', '/admin/api/accounts/threads/clear-all', async (req, res) => {
+  const b = await body(req);
+  if (!b) return fail(res, 400, '请求体不是合法 JSON');
+  try {
+    ok(res, await threadJanitor.clearAllThreads({ ids: b.ids }));
+  } catch (e) {
+    fail(res, e.status || 502, e.message);
   }
 });
 

@@ -456,6 +456,36 @@ export class CapyAppClient {
     }, {}, { maxRetries: MAX_429_RETRIES }, clientId);
   }
 
+  async listJams(jwt, orgId, { limit = 200, cursor = "", signal, clientId = "" } = {}) {
+    const query = new URLSearchParams({ limit: String(limit) });
+    if (cursor)
+      query.set("cursor", cursor);
+    const body = await this.json(
+      jwt,
+      `/orgs/${encodeURIComponent(orgId)}/jams?${query.toString()}`,
+      { method: "GET", ...signal ? { signal } : {} },
+      {},
+      undefined,
+      clientId,
+    );
+    return {
+      items: Array.isArray(body?.items) ? body.items : [],
+      cursor: typeof body?.cursor === "string" && body.cursor ? body.cursor : null,
+    };
+  }
+
+  async deleteJams(jwt, orgId, jamIds, signal, clientId = "") {
+    const ids = [...new Set((Array.isArray(jamIds) ? jamIds : []).map((id) => String(id ?? "").trim()).filter(Boolean))];
+    if (ids.length === 0)
+      return [];
+    const body = await this.json(jwt, `/orgs/${encodeURIComponent(orgId)}/jams/delete`, {
+      method: "POST",
+      body: JSON.stringify({ jamIds: ids }),
+      ...signal ? { signal } : {},
+    }, {}, { maxRetries: MAX_429_RETRIES }, clientId);
+    return Array.isArray(body?.outcomes) ? body.outcomes : [];
+  }
+
   async request(jwt, route, init, extraHeaders = {}, retry, clientId = "", store = false) {
     const version = await this.versionProbe.currentVersion();
     const userAgent = desktopUserAgent(version);
