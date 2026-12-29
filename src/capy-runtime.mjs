@@ -73,13 +73,9 @@ function proxyFetchForAccount(acc) {
       if (proxy) {
         proxyPool.markFailure(proxy, error);
         const mode = acc.proxyMode || 'direct';
-        if (mode === 'auto' || mode === 'rotate' || mode === 'bind') {
-          if (mode === 'bind') {
-            // keep behavior aligned with ty-proxy: switch bound proxy to rotate on failure
-            acc.proxyMode = 'rotate';
-            acc.proxyId = '';
-            store.saveSoon();
-          }
+        // Only auto/rotate fail over to another proxy. A bound proxy keeps its
+        // binding and fails instead of silently changing egress.
+        if (mode === 'auto' || mode === 'rotate') {
           const exclude = new Set([proxy.id]);
           let second = null;
           try {

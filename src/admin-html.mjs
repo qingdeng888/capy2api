@@ -999,17 +999,20 @@ async function editAccountProxy(id){
         '<option value="rotate"'+(mode==='rotate'?' selected':'')+'>轮询(每次请求换一个代理)</option>'+
         '<option value="bind"'+(mode==='bind'?' selected':'')+'>固定代理</option>'+
       '</select></div>'+
-    '<div class="field"><label class="fl">固定代理(仅「固定代理」模式使用)</label>'+
+    '<div class="field" id="ap-proxy-field" style="'+(mode==='bind'?'':'display:none')+'"><label class="fl">固定代理</label>'+
       '<select id="ap-proxy">'+(opts||'<option value="">(代理池为空)</option>')+'</select></div>'+
-    '<div class="hint">WebSocket(设备隧道/realtime)也会使用同一代理；代理失败时自动切换。</div>',
+    '<div class="hint">WebSocket(设备隧道/realtime)也会使用同一代理。固定代理失败时不会自动切换，账号会暂时不可用；自动分配/轮询模式失败时会换下一个可用代理，且不会静默走直连。</div>',
     async function(){
       try{
         var mode2=document.getElementById('ap-mode').value;
         var pid=document.getElementById('ap-proxy').value;
+        if(mode2==='bind'&&!pid) return toast('固定代理模式必须选择一个代理','err');
         await api('accounts/proxy',{id:id,mode:mode2,proxyId:mode2==='bind'?pid:''});
         closeModal();toast('代理绑定已保存','ok');loadAccounts();
       }catch(e){toast(e.message,'err')}
     });
+  var sel=document.getElementById('ap-mode'), field=document.getElementById('ap-proxy-field');
+  if(sel&&field) sel.addEventListener('change',function(){field.style.display=sel.value==='bind'?'':'none'});
 }
 
 // ---------- add account ----------

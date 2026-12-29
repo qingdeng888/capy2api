@@ -521,6 +521,10 @@ route('POST', '/admin/api/accounts/proxy', async (req, res) => {
   const acc = pool.getById(b.id);
   if (!acc) return fail(res, 404, '账号不存在');
   const mode = ['direct', 'auto', 'bind', 'rotate'].includes(b.mode) ? b.mode : 'direct';
+  if (mode === 'bind') {
+    const px = proxy.get(String(b.proxyId || ''));
+    if (!px) return fail(res, 400, '固定代理模式必须选择一个存在的代理');
+  }
   acc.proxyMode = mode;
   acc.proxyId = mode === 'bind' ? String(b.proxyId || '') : '';
   acc.updatedAt = Date.now();

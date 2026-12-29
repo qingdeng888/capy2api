@@ -205,11 +205,65 @@ function autoIndex(accountId, n) {
 let rotateCursor = 0;
 
 /**
+ * Pure proxy selection used by forAccount (exported for tests).
+ * - bind: always returns the explicitly bound proxy, even when it is cooling
+ *   down after a failure, so a chosen proxy is never silently replaced
+ * - auto: stable per-account choice over the enabled list, skipping unavailable
+ *   proxies
+ * - rotate: round-robin over currently usable proxies
+ * Returns { proxy, cursor } with proxy=null when no proxy should be used.
+ */
+export function selectProxy(acc, list, { exclude, cursor = 0 } = {}) {
+  if (!acc)
+    return { proxy: null, cursor };
+  const mode = acc.proxyMode || 'direct';
+  if (mode === 'direct' || mode === 'none')
+    return { proxy: null, cursor };
+  const skip = exclude || new Set();
+  const enabled = Array.isArray(list) ? list : [];
+  if (!enabled.length)
+    throw new Error('代理池没有可用代理(账号代理模式: ' + mode + ')');
+  if (mode === 'bind') {
+    const bound = enabled.find((p) => p.id === acc.proxyId);
+    if (!bound) {
+      const configured = Boolean(acc.proxyId);
+      throw new Error(configured
+        ? '固定代理不存在或已停用，请重新选择代理'
+        : '账号代理模式为固定代理，但尚未选择具体代理');
+    }
+    if (skip.has(bound.id))
+      throw new Error('固定代理本轮已失败，不会自动切换到其它代理');
+    return { proxy: bound, cursor };
+  }
+  // Proxy modes must never silently fall back to direct. Prefer usable
+  // proxies, then non-skipped ones, then the full enabled list.
+  let candidates = enabled.filter((p) => available(p) && !skip.has(p.id));
+  if (!candidates.length)
+    candidates = enabled.filter((p) => !skip.has(p.id));
+  if (!candidates.length)
+    candidates = enabled;
+  if (mode === 'rotate') {
+    const proxy = candidates[cursor % candidates.length];
+    return { proxy, cursor: cursor + 1 };
+  }
+  // auto: hash the account id over the full enabled list for stability, then
+  // walk forward to the first usable proxy.
+  const start = autoIndex(acc.id, enabled.length);
+  for (let i = 0; i < enabled.length; i++) {
+    const p = enabled[(start + i) % enabled.length];
+    if (candidates.includes(p))
+      return { proxy: p, cursor };
+  }
+  return { proxy: candidates[0], cursor };
+}
+
+/**
  * Pick a proxy for an account. Returns null for direct.
  * Modes:
  *  direct: no proxy
  *  auto: stable per-account assignment, falls back to other usable proxies
- *  bind: pin to proxyId; falls back to rotate when unavailable
+ *  bind: pin to proxyId; unavailable/missing proxy fails loudly instead of
+ *        silently routing through a different exit
  *  rotate: round-robin each call
  */
 export function forAccount(acc, exclude) {
@@ -220,28 +274,9 @@ export function forAccount(acc, exclude) {
   if (!list.length) {
     throw new Error('代理池没有可用代理(账号代理模式: ' + mode + ')');
   }
-  const skip = exclude || new Set();
-  const usable = list.filter((p) => available(p) && !skip.has(p.id));
-  if (mode === 'bind') {
-    const bound = list.find((p) => p.id === acc.proxyId);
-    if (bound && !skip.has(bound.id) && available(bound)) return bound;
-    acc.proxyMode = 'rotate';
-    acc.proxyId = '';
-    store.saveSoon();
-    log(`[proxy] account ${acc.name || acc.id} bound proxy unavailable, switched to rotate`);
-  }
-  if (mode === 'rotate') {
-    const pool = usable.length ? usable : list;
-    return pool[rotateCursor++ % pool.length] || null;
-  }
-  const base = usable.length ? usable : list;
-  if (!base.length) return null;
-  const start = autoIndex(acc.id, base.length);
-  for (let i = 0; i < base.length; i++) {
-    const p = base[(start + i) % base.length];
-    if (!skip.has(p.id)) return p;
-  }
-  return base[0];
+  const picked = selectProxy(acc, list, { exclude, cursor: rotateCursor });
+  rotateCursor = picked.cursor;
+  return picked.proxy;
 }
 
 function bindCounts() {
@@ -347,4 +382,3 @@ export async function testMany(ids, concurrency = 6) {
   await Promise.all(Array.from({ length: Math.min(concurrency, Math.max(1, list.length)) }, worker));
   return results;
 }
-
