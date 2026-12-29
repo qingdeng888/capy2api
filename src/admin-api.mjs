@@ -124,6 +124,7 @@ route('GET', '/admin/api/overview', async (req, res) => {
     realtime: cfg.REALTIME_ENABLED,
     threadReuse: cfg.THREAD_REUSE,
     machineTools: cfg.MACHINE_TOOLS,
+    nativeTools: cfg.NATIVE_TOOLS,
   });
 });
 
@@ -548,6 +549,7 @@ route('GET', '/admin/api/settings', async (req, res) => {
       realtime: cfg.REALTIME_ENABLED,
       threadReuse: cfg.THREAD_REUSE,
       machineTools: cfg.MACHINE_TOOLS,
+      nativeTools: cfg.NATIVE_TOOLS,
     },
   });
 });

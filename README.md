@@ -20,7 +20,7 @@ Capy 协议层（登录、会话换票、API Key 签发、线程/实时流、工
 | --- | --- |
 | OpenAI 兼容端点 | `GET /v1/models`、`POST /v1/chat/completions`、`POST /v1/responses`、`GET /v1/usage` |
 | 流式 / 非流式 | SSE 流式、非流式聚合；支持 `reasoning_content` 推理内容 |
-| 工具调用 | OpenAI `tools` / Anthropic `tool_use` / Responses API 工具；自动嗅探 JSON 信封并桥接 Capy 原生工具 |
+| 工具调用 | OpenAI `tools` / Anthropic `tool_use` / Responses API 工具；默认禁用 Capy 原生工具，统一通过 JSON 信封桥接客户端工具（`CAPY2API_NATIVE_TOOLS=1` 可放开无 tools 请求的原生工具） |
 | 多账号池 | 账号密码 / 验证码 / Cookie / 导入 JSON 添加；轮询 / 填充 / 随机策略；失败自动换号、429 冷却、401 自动刷新 |
 | 会话粘性 | 按 `prompt_cache_key` / 会话头 / 首条消息固定账号，保护上游前缀缓存（TTL 可配） |
 | 线程自动清理 | 每个 Session ID 绑定上游 `jam_*` 线程；空闲超过 TTL（默认 2 小时）自动调用上游删除接口并清理本地绑定 / 工作区；账号池页可一键「清除上游所有 Threads」 |
@@ -100,6 +100,7 @@ pool+http://9.9.9.9:3128
 | `CAPY2API_THREAD_GC_INTERVAL_MS` | `60000` | 扫描本地过期绑定的间隔（毫秒，0 关闭） |
 | `CAPY2API_THREAD_GC_SCAN_INTERVAL_MS` | `300000` | 扫描上游超时线程的间隔（毫秒，0 关闭） |
 | `CAPY2API_MACHINE_TOOLS` | `full` | 无头设备机器工具能力：`full`（文件 + bash）、`files`（仅文件工具）、`off`（全部禁用） |
+| `CAPY2API_NATIVE_TOOLS` | `0` | 为 `1` 时，请求未提供 `tools` 也允许 Capy 原生工具；默认禁用，只允许客户端通过 `tools` 声明的工具 |
 | `CAPY2API_PROMPT_VARIANT` | `auto` | 提示词变体：`auto` / `minimal` |
 | `CAPY2API_DEVICE_NAME` | 自动 | 无头设备名 |
 | `CAPY2API_USAGE_AUTO_REFRESH_MS` | `300000` | 后台余额/用量刷新间隔（0 关闭） |
@@ -153,6 +154,7 @@ CAPY2API_ADMIN_PASSWORD='强密码' node server.mjs
 - 会话 Cookie 为 `HttpOnly; SameSite=Strict`。
 - API Key 使用常量时间比较；支持启停、过期、额度、模型白名单。
 - `CAPY2API_MACHINE_TOOLS` 默认为 `full`，即远程 Capy 线程可以在一机一账号的无头设备工作区里执行 bash；如果只需要文件读写或担心宿主机安全，请设为 `files` 或 `off`。
+- `CAPY2API_NATIVE_TOOLS` 默认为 `0`：即使客户端没传 `tools`，Capy 的内置工具也会被拒绝，避免网关绕过客户端工具策略直接操作宿主机。
 - `data/`、`*.log`、`.env` 已在 `.gitignore` 中排除。
 
 ## 目录结构

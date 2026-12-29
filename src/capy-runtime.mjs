@@ -226,6 +226,7 @@ export function createRuntime(acc) {
     logger,
     tools,
     toolsEnabled: true,
+    nativeToolsEnabled: cfg.NATIVE_TOOLS,
     nativeToolGuard,
     toolBridge,
     realtime,

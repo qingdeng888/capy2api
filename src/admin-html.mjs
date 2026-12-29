@@ -705,6 +705,7 @@ async function loadDash(){
       ['Realtime 流','<span class="st '+(d.realtime?'active':'disabled')+'">'+(d.realtime?'启用':'关闭')+'</span>'],
       ['线程复用','<span class="st '+(d.threadReuse?'active':'disabled')+'">'+(d.threadReuse?'启用':'关闭')+'</span>'],
       ['设备机器工具','<code>'+esc(d.machineTools)+'</code>'],
+      ['原生工具',(d.nativeTools?'<span class="st active">允许(无 tools 时)</span>':'<span class="st disabled">默认禁用</span>')],
       ['会话粘性', d.sticky.enabled
         ? '<span class="st active">已启用</span> · 有效期 '+d.sticky.ttlMinutes+' 分钟 · 当前绑定 '+d.sticky.size+' 段会话 · 命中 '+d.sticky.hits+' / 未命中 '+d.sticky.misses
         : '<span class="hint">未启用(设置页可开启)</span>'],
@@ -1476,7 +1477,9 @@ async function loadSettings(){
       '<dt>Realtime</dt><dd>'+esc(String(s.env.realtime))+'</dd>'+
       '<dt>线程复用</dt><dd>'+esc(String(s.env.threadReuse))+'</dd>'+
       '<dt>设备机器工具</dt><dd><code>'+esc(String(s.env.machineTools))+'</code>'+
-        (s.env.machineTools==='full'?' <span class="hint">(允许 bash 命令执行)</span>':s.env.machineTools==='files'?' <span class="hint">(仅文件工具，bash 被拒绝)</span>':' <span class="hint">(全部机器工具禁用)</span>')+'</dd>';
+        (s.env.machineTools==='full'?' <span class="hint">(允许 bash 命令执行)</span>':s.env.machineTools==='files'?' <span class="hint">(仅文件工具，bash 被拒绝)</span>':' <span class="hint">(全部机器工具禁用)</span>')+'</dd>'+
+      '<dt>原生工具</dt><dd>'+(s.env.nativeTools?'<span class="st active">允许</span>':'<span class="st disabled">已禁用</span>')+
+        ' <span class="hint">'+(s.env.nativeTools?'请求未带 tools 时 Capy 可用内置工具':'请求未带 tools 时也禁止 Capy 内置工具')+'</span></dd>';
     var ov=await api('overview');
     document.getElementById('s-datadir').textContent=ov.dataDir+'/store.json';
   }catch(e){toast('加载设置失败: '+e.message,'err')}

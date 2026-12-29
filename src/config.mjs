@@ -55,6 +55,11 @@ export const cfg = {
   // Matches upstream magpie-capy-desktop default: file tools + bash. Set to
   // `files` or `off` to restrict what remote Capy threads may run on the host.
   MACHINE_TOOLS: process.env.CAPY2API_MACHINE_TOOLS || 'full',
+  // OpenAI-compatible clients normally declare their own tools; keep Capy's
+  // native tools disabled so a turn only uses the tools the client sent.
+  // Set CAPY2API_NATIVE_TOOLS=1 to let Capy run its own tools when the request
+  // has no `tools`.
+  NATIVE_TOOLS: boolEnv('CAPY2API_NATIVE_TOOLS', false),
   REALTIME_ENABLED: boolEnv('CAPY2API_REALTIME', true),
   THREAD_REUSE: boolEnv('CAPY2API_THREAD_REUSE', true),
   THREAD_PERSIST: boolEnv('CAPY2API_THREAD_PERSIST', true),

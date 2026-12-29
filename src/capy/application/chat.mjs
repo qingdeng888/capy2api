@@ -16,6 +16,22 @@ const MAX_CONSECUTIVE_BUSY_PROBES = 3;
 const PUBLIC_SSE_MAX_ATTEMPTS = 3;
 const PUBLIC_SSE_RETRY_MS = 300;
 
+export function nativeToolBlockReasonFor({ toolBridge, clientToolNames, nativeToolsDisabled }) {
+  if (toolBridge) {
+    return `Capy 内置工具在本轮已禁用：客户端提供了自己的工具（${[...clientToolNames].join(", ")}），必须通过 JSON 信封调用它们。不要调用 execute/read/write/edit/bash/wait 等 Capy 原生工具。请只回复一个 JSON 对象：{"tool_calls":[{"name":"<客户端工具名>","arguments":{...}}]}。`;
+  }
+  if (nativeToolsDisabled) {
+    return "本轮没有可用的工具（请求方未提供工具）。不要调用 execute/read/write/edit/bash/wait 等内置工具；请直接用文本回答。";
+  }
+  return "";
+}
+
+export function nativeToolsPromptNote({ clientTools, nativeToolsDisabled }) {
+  if (!nativeToolsDisabled || (Array.isArray(clientTools) && clientTools.length > 0))
+    return "";
+  return "本轮没有可用的工具（请求方未提供工具）。请直接用文本回答，不要调用任何工具。";
+}
+
 export class ChatUseCase {
   options;
   jwtCache = new Map;
@@ -113,15 +129,15 @@ export class ChatUseCase {
     const jwt = await this.sessionJwt(session, run.signal);
     const account = accountKey(session);
     const modelId = run.modelId ?? request.model;
-    const toolInstruction = this.options.toolsEnabled ? this.options.tools.instruction(request.tools ?? [], request.toolChoice) : "";
-    const toolHash = toolInstruction ? hashMessages([{ role: "system", content: toolInstruction }]) : "";
     const clientTools = parseClientTools(request.tools ?? []);
     const clientToolNames = new Set(clientTools.map((tool) => tool.name));
     const toolBridge = clientToolNames.size > 0;
+    const toolInstruction = this.options.toolsEnabled ? this.options.tools.instruction(request.tools ?? [], request.toolChoice) : "";
+    const toolHash = toolInstruction ? hashMessages([{ role: "system", content: toolInstruction }]) : "";
     const nativeToolGuard = this.options.nativeToolGuard;
-    const nativeToolBlockReason = toolBridge
-      ? `Capy 内置工具在本轮已禁用：客户端提供了自己的工具（${[...clientToolNames].join(", ")}），必须通过 JSON 信封调用它们。不要调用 execute/read/write/edit/bash/wait 等 Capy 原生工具。请只回复一个 JSON 对象：{"tool_calls":[{"name":"<客户端工具名>","arguments":{...}}]}。`
-      : "";
+    const nativeToolsDisabled = this.options.nativeToolsEnabled !== true;
+    const nativeToolBlockReason = nativeToolBlockReasonFor({ toolBridge, clientToolNames, nativeToolsDisabled });
+    const nativeToolsNote = nativeToolsPromptNote({ clientTools, nativeToolsDisabled });
     const realtimeClient = this.options.realtime;
     const realtimeAvailable = Boolean(realtimeClient)
       && (typeof realtimeClient.isAvailable !== "function" || realtimeClient.isAvailable(account));
@@ -558,10 +574,14 @@ export class ChatUseCase {
           prompt += `\n\n提醒：Capy 原生工具已禁用；请只用 JSON 信封 {"tool_calls":[...]} 调用客户端工具。`;
       } else {
         prompt = deltaText();
+        if (nativeToolsNote)
+          prompt += `\n\n${nativeToolsNote}`;
       }
     }
     if (!reused) {
       prompt = buildPrompt(request.messages, { toolInstruction, nonce: this.options.ids.uuid() });
+      if (nativeToolsNote)
+        prompt += `\n\n${nativeToolsNote}`;
     }
     if (prompt.length > PROMPT_CHAR_LIMIT)
       throw new CapyError("invalid_request", `提示词超过 ${PROMPT_CHAR_LIMIT} 字符上限，请缩短对话历史后重试`);
@@ -580,7 +600,10 @@ export class ChatUseCase {
       } else if (toolBridge) {
         nativeToolGuard?.block(entry.jamId, nativeToolBlockReason);
       } else {
-        nativeToolGuard?.unblock(entry.jamId);
+        if (nativeToolsDisabled)
+          nativeToolGuard?.block(entry.jamId, nativeToolBlockReason);
+        else
+          nativeToolGuard?.unblock(entry.jamId);
       }
       try {
         await this.options.app.sendMessage(jwt, session.orgId, entry.jamId, {
@@ -626,6 +649,8 @@ export class ChatUseCase {
           reused = false;
           entry = null;
           prompt = buildPrompt(request.messages, { toolInstruction, nonce: this.options.ids.uuid() });
+          if (nativeToolsNote)
+            prompt += `\n\n${nativeToolsNote}`;
         } else {
           throw error;
         }
@@ -638,7 +663,7 @@ export class ChatUseCase {
         const requestId = this.options.ids.ulid();
         if (toolBridgeActive)
           this.registerBridgeContext(jamId, session, jwt, request, clientTools, nativeToolBlockReason);
-        else if (toolBridge)
+        else if (toolBridge || nativeToolsDisabled)
           nativeToolGuard?.block(jamId, nativeToolBlockReason);
         if (useHeadless && workspace?.kind === "linked" && workspace.root)
           this.options.device.bindWorkspace?.(session, jamId, workspace.root);
