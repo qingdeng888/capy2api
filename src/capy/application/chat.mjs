@@ -1130,6 +1130,23 @@ export class ChatUseCase {
                 retryAttempt = true;
                 break;
               }
+              // Capy reports run-end "waiting" after a final message_user/tool
+              // hand-off even though the answer has already been delivered.
+              // A missing error record likewise means there is nothing to report:
+              // treat an already-emitted reply as a normal completion instead of
+              // appending a bogus error after it (which makes clients retry).
+              if ((event.status === "waiting" || !failure) && (emitted || emittedText)) {
+                if (emittedText) {
+                  completedNormally = true;
+                  finalizeThread();
+                  yield { type: "done" };
+                  return;
+                }
+                if (promoteReasoning()) {
+                  yield* finishWithReasoning();
+                  return;
+                }
+              }
               if (isEmptyReplyError(failure) && promoteReasoning()) {
                 yield* finishWithReasoning(true);
                 return;

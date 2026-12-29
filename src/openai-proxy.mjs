@@ -736,7 +736,9 @@ async function handleChat(req, res, ctx, isResponses) {
         res.end();
         recordSuccess(ctx, {
           tokensIn: promptTokens,
-          tokensOut: encoded.usage?.tokensOut ?? estimateOut(),
+          // Streaming usage is only known after the body has been drained;
+          // encoded.usage is computed before consumption and would log 0.
+          tokensOut: estimateOut(),
           firstTokenMs: tap.firstTokenMs,
           source: 'capy',
         });

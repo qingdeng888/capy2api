@@ -586,7 +586,7 @@ export class RealtimeClient {
         clearSettle();
         const status = typeof delta.status === "string" ? delta.status.toLowerCase() : "";
         if (status === "failed" || status === "waiting") {
-          push({ type: "failed" });
+          push({ type: "failed", status });
           finish();
           return;
         }
