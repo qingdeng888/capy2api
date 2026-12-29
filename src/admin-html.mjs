@@ -1475,7 +1475,8 @@ async function loadSettings(){
     document.getElementById('s-env').innerHTML=
       '<dt>Realtime</dt><dd>'+esc(String(s.env.realtime))+'</dd>'+
       '<dt>线程复用</dt><dd>'+esc(String(s.env.threadReuse))+'</dd>'+
-      '<dt>设备机器工具</dt><dd><code>'+esc(String(s.env.machineTools))+'</code></dd>';
+      '<dt>设备机器工具</dt><dd><code>'+esc(String(s.env.machineTools))+'</code>'+
+        (s.env.machineTools==='full'?' <span class="hint">(允许 bash 命令执行)</span>':s.env.machineTools==='files'?' <span class="hint">(仅文件工具，bash 被拒绝)</span>':' <span class="hint">(全部机器工具禁用)</span>')+'</dd>';
     var ov=await api('overview');
     document.getElementById('s-datadir').textContent=ov.dataDir+'/store.json';
   }catch(e){toast('加载设置失败: '+e.message,'err')}

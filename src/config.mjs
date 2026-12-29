@@ -52,7 +52,9 @@ export const cfg = {
   MAX_BODY_BYTES: intEnv('CAPY2API_MAX_BODY_MB', 32, 1) * 1024 * 1024,
   FIRST_EVENT_TIMEOUT_MS: intEnv('CAPY2API_FIRST_EVENT_TIMEOUT_MS', 120_000, 1000),
 
-  MACHINE_TOOLS: process.env.CAPY2API_MACHINE_TOOLS || 'files',
+  // Matches upstream magpie-capy-desktop default: file tools + bash. Set to
+  // `files` or `off` to restrict what remote Capy threads may run on the host.
+  MACHINE_TOOLS: process.env.CAPY2API_MACHINE_TOOLS || 'full',
   REALTIME_ENABLED: boolEnv('CAPY2API_REALTIME', true),
   THREAD_REUSE: boolEnv('CAPY2API_THREAD_REUSE', true),
   THREAD_PERSIST: boolEnv('CAPY2API_THREAD_PERSIST', true),

@@ -99,7 +99,7 @@ pool+http://9.9.9.9:3128
 | `CAPY2API_THREAD_TTL_MS` | `7200000` | 线程空闲多久后自动删除上游线程（毫秒，默认 2 小时） |
 | `CAPY2API_THREAD_GC_INTERVAL_MS` | `60000` | 扫描本地过期绑定的间隔（毫秒，0 关闭） |
 | `CAPY2API_THREAD_GC_SCAN_INTERVAL_MS` | `300000` | 扫描上游超时线程的间隔（毫秒，0 关闭） |
-| `CAPY2API_MACHINE_TOOLS` | `files` | 无头设备机器工具能力 |
+| `CAPY2API_MACHINE_TOOLS` | `full` | 无头设备机器工具能力：`full`（文件 + bash）、`files`（仅文件工具）、`off`（全部禁用） |
 | `CAPY2API_PROMPT_VARIANT` | `auto` | 提示词变体：`auto` / `minimal` |
 | `CAPY2API_DEVICE_NAME` | 自动 | 无头设备名 |
 | `CAPY2API_USAGE_AUTO_REFRESH_MS` | `300000` | 后台余额/用量刷新间隔（0 关闭） |
@@ -152,6 +152,7 @@ CAPY2API_ADMIN_PASSWORD='强密码' node server.mjs
 - 管理后台密码默认只从环境变量读取；可在后台修改（PBKDF2 加盐保存）。
 - 会话 Cookie 为 `HttpOnly; SameSite=Strict`。
 - API Key 使用常量时间比较；支持启停、过期、额度、模型白名单。
+- `CAPY2API_MACHINE_TOOLS` 默认为 `full`，即远程 Capy 线程可以在一机一账号的无头设备工作区里执行 bash；如果只需要文件读写或担心宿主机安全，请设为 `files` 或 `off`。
 - `data/`、`*.log`、`.env` 已在 `.gitignore` 中排除。
 
 ## 目录结构
