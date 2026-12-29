@@ -590,6 +590,8 @@ async function handleChat(req, res, ctx, isResponses) {
     if (!acc) break;
     exclude.add(acc.id);
     ctx.account = acc;
+    pool.beginAccountRequest(acc.id);
+    try {
     let prep = null;
     try {
       prep = await runOneAttempt(ctx, acc, body, isResponses, req, controller.signal);
@@ -795,6 +797,9 @@ async function handleChat(req, res, ctx, isResponses) {
       }
       pool.recordResult(acc, { success: false });
       log(`[${acc.name}] request failed: ${error.message}`);
+    }
+    } finally {
+      pool.endAccountRequest(acc.id);
     }
   }
   const poolMsg = pool.describeStatus();

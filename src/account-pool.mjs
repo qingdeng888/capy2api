@@ -5,6 +5,29 @@ import { store } from './store.mjs';
 import * as account from './account.mjs';
 import * as sticky from './sticky.mjs';
 
+// Live per-account concurrency counter. Kept in memory only: a restart has no
+// in-flight requests to account for.
+const inFlight = new Map();
+
+export function beginAccountRequest(id) {
+  if (!id) return 0;
+  const n = (inFlight.get(id) || 0) + 1;
+  inFlight.set(id, n);
+  return n;
+}
+
+export function endAccountRequest(id) {
+  if (!id) return 0;
+  const n = Math.max(0, (inFlight.get(id) || 0) - 1);
+  if (n === 0) inFlight.delete(id);
+  else inFlight.set(id, n);
+  return n;
+}
+
+export function inFlightOf(id) {
+  return inFlight.get(id) || 0;
+}
+
 function rollDate(acc, t) {
   const s = acc.stats;
   s.date = t;
@@ -157,43 +180,70 @@ export function fallbackProxyToRotate(acc) {
 
 export function pickAccount(exclude, opts = {}) {
   const d = refreshStatuses();
-  const active = d.accounts.filter((a) => a.status === 'active' && !(exclude && exclude.has(a.id)));
-  if (active.length === 0) return null;
   const sessionKey = opts.sessionKey || '';
+  const notExcluded = (a) => !(exclude && exclude.has(a.id));
+  const active = d.accounts.filter((a) => a.status === 'active' && notExcluded(a));
   // A persisted thread binding wins over the in-memory sticky map and the
   // configured strategy, so a Session ID keeps its account/thread across
   // gateway restarts.
   const preferredId = opts.preferredAccountId || '';
-  if (preferredId) {
-    const preferred = active.find((a) => a.id === preferredId);
-    if (preferred) {
-      if (sessionKey) {
-        sticky.bind(sessionKey, preferred.id);
-        sticky.touch(sessionKey);
-      }
-      return preferred;
-    }
-  }
-  if (sessionKey) {
-    const boundId = sticky.get(sessionKey);
-    if (boundId) {
-      const bound = active.find((a) => a.id === boundId);
-      if (bound) {
-        sticky.touch(sessionKey);
-        return bound;
+  if (active.length > 0) {
+    if (preferredId) {
+      const preferred = active.find((a) => a.id === preferredId);
+      if (preferred) {
+        if (sessionKey) {
+          sticky.bind(sessionKey, preferred.id);
+          sticky.touch(sessionKey);
+        }
+        return preferred;
       }
     }
+    if (sessionKey) {
+      const boundId = sticky.get(sessionKey);
+      if (boundId) {
+        const bound = active.find((a) => a.id === boundId);
+        if (bound) {
+          sticky.touch(sessionKey);
+          return bound;
+        }
+      }
+    }
+  } else {
+    // Every active account is in cooldown (or excluded): fall back to the one
+    // that recovers soonest instead of failing the request outright.
+    const cooling = d.accounts
+      .filter((a) => a.status === 'cooldown' && notExcluded(a))
+      .sort((a, b) => (a.cooldownUntil || 0) - (b.cooldownUntil || 0));
+    if (cooling.length === 0) return null;
+    const acc = cooling[0];
+    log(`all accounts cooling, trying earliest-recovering [${acc.name}]`);
+    return acc;
   }
+  const concurrency = Math.max(1, Number(cfg.MAX_CONCURRENT_PER_ACCOUNT) || 1);
+  const underCap = active.filter((a) => inFlightOf(a.id) < concurrency);
+  const pool = underCap.length > 0 ? underCap : active;
+  const minLoad = Math.min(...pool.map((a) => inFlightOf(a.id)));
+  const tied = pool.filter((a) => inFlightOf(a.id) === minLoad);
   const strategy = d.settings.strategy || 'round_robin';
   let acc;
   if (strategy === 'fill') {
-    acc = active[0];
+    acc = tied[0];
   } else if (strategy === 'random') {
-    acc = active[crypto.randomInt(active.length)];
+    acc = tied[crypto.randomInt(tied.length)];
   } else {
-    if (d.currentIdx >= active.length) d.currentIdx = 0;
-    acc = active[d.currentIdx];
-    d.currentIdx = (d.currentIdx + 1) % active.length;
+    // Round-robin among the least-loaded accounts, scanning from currentIdx
+    // in account-list order so ties rotate fairly.
+    const n = d.accounts.length;
+    let chosenIdx = d.accounts.indexOf(tied[0]);
+    for (let step = 0; step < n; step++) {
+      const idx = (d.currentIdx + step) % n;
+      if (tied.includes(d.accounts[idx])) {
+        chosenIdx = idx;
+        break;
+      }
+    }
+    acc = d.accounts[chosenIdx] || tied[0];
+    d.currentIdx = (chosenIdx + 1) % Math.max(1, n);
     store.saveSoon();
   }
   if (sessionKey) sticky.bind(sessionKey, acc.id);
@@ -267,6 +317,11 @@ export function recordResult(acc, { success, tokensIn = 0, tokensOut = 0, credit
     s.cacheMissTotal += Number(cacheMiss);
   }
   raw.lastUsed = Date.now();
+  if (success && raw.status === 'cooldown') {
+    raw.status = 'active';
+    raw.cooldownUntil = 0;
+    raw.lastReason = '';
+  }
   store.saveSoon();
 }
 

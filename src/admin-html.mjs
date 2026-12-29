@@ -779,12 +779,16 @@ async function loadAccounts(){
       var note=a.status==='cooldown'&&a.cooldownUntil
         ? '冷却至 '+ts(a.cooldownUntil)+(a.lastReason?' · '+esc(a.lastReason):'')
         : esc(a.lastReason||'');
+      if(a.sessionOk===false) note += (note?' · ':'')+'<span style="color:var(--red)" title="'+esc(a.sessionError||'')+'">会话异常: '+esc(String(a.sessionError||'').slice(0,60))+'</span>';
       return '<tr>'+
         '<td><input type="checkbox" data-accid="'+esc(a.id)+'" '+(ACC_SEL[a.id]?'checked':'')+' onchange="accountToggle(\\''+a.id+'\\',this.checked)"></td>'+
         '<td><div style="font-weight:600">'+esc(a.name)+'</div>'+
           '<div class="mono" style="color:var(--text3)">'+esc(a.email||a.uid||'')+'</div>'+
           (a.hasApiKey?'<div class="hint" style="font-size:11px">key '+esc(a.apiKeyPreview)+'</div>':'')+'</td>'+
-        '<td><span class="st '+st+'">'+(ST_TEXT[st]||st)+'</span></td>'+
+        '<td><span class="st '+st+'">'+(ST_TEXT[st]||st)+'</span>'+
+          (a.inFlight>0?'<div class="hint" style="font-size:11px">处理中 '+a.inFlight+'</div>':'')+
+          (a.sessionOk===false?'<div class="hint" style="font-size:11px;color:var(--red)" title="'+esc(a.sessionError||'')+'">会话异常</div>':'')+
+          '</td>'+
         '<td>'+balCell(a)+' <button class="btn sm" onclick="refreshBalance(\\''+a.id+'\\',this)">查</button></td>'+
         '<td>'+deviceCell(a)+' <button class="btn sm" onclick="connectDevice(\\''+a.id+'\\',this)">连接</button></td>'+
         '<td>'+proxyCell(a)+'</td>'+

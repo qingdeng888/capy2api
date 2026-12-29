@@ -242,7 +242,23 @@ export function createRuntime(acc) {
     clientJwt: acc.clientJwt,
     sessionId: acc.sessionId,
   };
-  const origSessionJwt = app.sessionJwt.bind(app);
+  const rawSessionJwt = app.sessionJwt.bind(app);
+  const origSessionJwt = async (passedClerk, signal) => {
+    try {
+      const jwt = await rawSessionJwt(passedClerk, signal);
+      acc.sessionOk = true;
+      acc.sessionError = '';
+      acc.sessionCheckedAt = Date.now();
+      store.saveSoon();
+      return jwt;
+    } catch (error) {
+      acc.sessionOk = false;
+      acc.sessionError = String(error?.message || error).slice(0, 200);
+      acc.sessionCheckedAt = Date.now();
+      store.saveSoon();
+      throw error;
+    }
+  };
   app.sessionJwt = async (passedClerk, signal) => {
     const c = passedClerk && passedClerk.clientJwt ? passedClerk : clerk;
     const jwt = await origSessionJwt(c, signal);

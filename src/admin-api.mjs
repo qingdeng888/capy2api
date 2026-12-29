@@ -135,6 +135,7 @@ route('GET', '/admin/api/accounts', async (req, res) => {
   ok(res, pool.listAccounts().map((a) => {
     const px = a.proxyId ? proxy.get(a.proxyId) : null;
     return Object.assign(a, {
+      inFlight: pool.inFlightOf(a.id),
       proxyAddress: px ? proxy.maskUrl(px.url) : '',
       proxyEnabled: px ? px.enabled !== false : false,
       proxyPoolFlag: px ? !!px.pool : false,

@@ -486,6 +486,18 @@ export class CapyAppClient {
     return Array.isArray(body?.outcomes) ? body.outcomes : [];
   }
 
+  /** Fetch the ad payload for one thread (free ad models need an ad loaded). */
+  async getJamAd(jwt, orgId, jamId, signal, clientId = "") {
+    return await this.json(
+      jwt,
+      `/orgs/${encodeURIComponent(orgId)}/jams/${encodeURIComponent(jamId)}/ad`,
+      { method: "GET", ...signal ? { signal } : {} },
+      {},
+      { maxRetries: MAX_429_RETRIES },
+      clientId,
+    );
+  }
+
   async request(jwt, route, init, extraHeaders = {}, retry, clientId = "", store = false) {
     const version = await this.versionProbe.currentVersion();
     const userAgent = desktopUserAgent(version);

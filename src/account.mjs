@@ -176,6 +176,9 @@ export function publicView(acc) {
     deviceId: acc.deviceId || '',
     deviceName: acc.deviceName || '',
     deviceOnline: acc.deviceOnline === true,
+    sessionOk: acc.sessionOk !== false,
+    sessionError: acc.sessionError || '',
+    sessionCheckedAt: acc.sessionCheckedAt || 0,
     proxyMode: acc.proxyMode || 'direct',
     proxyId: acc.proxyId || '',
     stats: acc.stats || emptyStats(),
@@ -205,6 +208,9 @@ export function normalizeAccount(acc) {
   if (typeof acc.deviceToken !== 'string') acc.deviceToken = '';
   if (typeof acc.deviceName !== 'string') acc.deviceName = '';
   if (acc.deviceOnline === undefined) acc.deviceOnline = false;
+  if (typeof acc.sessionOk !== 'boolean') acc.sessionOk = true;
+  if (typeof acc.sessionError !== 'string') acc.sessionError = '';
+  if (typeof acc.sessionCheckedAt !== 'number') acc.sessionCheckedAt = 0;
   if (typeof acc.email !== 'string') acc.email = '';
   if (typeof acc.source !== 'string') acc.source = '';
   if (acc.balance === undefined) acc.balance = null;

@@ -75,6 +75,9 @@ export const cfg = {
   WORKSPACE: process.env.CAPY2API_WORKSPACE || '',
   API_KEY_NAME: process.env.CAPY2API_API_KEY_NAME || 'capy2api',
   USAGE_AUTO_REFRESH_MS: intEnv('CAPY2API_USAGE_AUTO_REFRESH_MS', 5 * 60 * 1000, 0),
+  // Proactively refresh each account's Clerk session and persist rotated
+  // credentials. 0 disables the background keepalive.
+  ACCOUNT_KEEPALIVE_MS: intEnv('CAPY2API_ACCOUNT_KEEPALIVE_MS', 5 * 60 * 1000, 0),
   USAGE_RETENTION_DAYS: intEnv('CAPY2API_USAGE_RETENTION_DAYS', 180, 1),
   REQLOG_RETENTION_DAYS: intEnv('CAPY2API_REQLOG_RETENTION_DAYS', 30, 1),
   LOG_RING_SIZE: intEnv('CAPY2API_LOG_RING_SIZE', 500, 10),

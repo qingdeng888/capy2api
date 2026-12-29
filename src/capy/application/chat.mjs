@@ -3,6 +3,7 @@ import { buildDeltaPrompt, buildPrompt, PROMPT_CHAR_LIMIT, textOfContent } from 
 import { CapyError, isAccountSuspended, isAuthError } from "../domain/errors.mjs";
 import { threadUrl } from "../adapters/capy/endpoints.mjs";
 import { DeviceUseCase } from "./device.mjs";
+import { isAdsGateError, isAdsModelId, loadJamAds } from "./ads.mjs";
 import { conversationKeyOf, hashMessages, lastUserText, sessionRouteKeyOf } from "./conversation.mjs";
 import { SharedInflight } from "./shared-inflight.mjs";
 import { PublicSseNormalizer } from "./stream.mjs";
@@ -13,8 +14,10 @@ const STALE_PROBE_MS = 90_000;
 const MAX_CONSECUTIVE_BUSY_PROBES = 3;
 // Long turns (15+ minutes of reasoning) can outlive a single public SSE
 // connection; reconnect with the Last-Event-ID cursor and resume.
-const PUBLIC_SSE_MAX_ATTEMPTS = 3;
+const PUBLIC_SSE_MAX_ATTEMPTS = 8;
 const PUBLIC_SSE_RETRY_MS = 300;
+const ADS_RETRY_LIMIT = 2;
+const ADS_RETRY_DELAY_MS = 1000;
 
 export function nativeToolBlockReasonFor({ toolBridge, clientToolNames, nativeToolsDisabled }) {
   if (toolBridge) {
@@ -125,10 +128,37 @@ export class ChatUseCase {
       return "";
     }
   }
+  async warmThreadAds(jwt, session, jamId, run, force = false) {
+    if (!jamId)
+      return;
+    await loadJamAds({
+      app: this.options.app,
+      jwt,
+      orgId: session.orgId,
+      jamId,
+      clientId: session.clientId,
+      signal: run.signal,
+      force,
+      onWarn: (message) => this.options.logger?.warn?.(message),
+    });
+  }
+  async resendAfterAds({ jwt, session, jamId, prompt, modelId, run }) {
+    await this.warmThreadAds(jwt, session, jamId, run, true);
+    await sleepMs(ADS_RETRY_DELAY_MS, run.signal);
+    await this.options.app.sendMessage(jwt, session.orgId, jamId, {
+      text: prompt,
+      modelId,
+      ...run.reasoningMode ? { reasoningMode: run.reasoningMode } : {},
+      ...run.files && run.files.length > 0 ? { files: run.files } : {},
+      clientKey: this.options.ids.uuid(),
+    }, run.signal, session.clientId);
+  }
   async* stream(session, request, run = {}) {
     const jwt = await this.sessionJwt(session, run.signal);
     const account = accountKey(session);
     const modelId = run.modelId ?? request.model;
+    const adsModel = isAdsModelId(modelId);
+    let adsGateRetries = 0;
     const clientTools = parseClientTools(request.tools ?? []);
     const clientToolNames = new Set(clientTools.map((tool) => tool.name));
     const toolBridge = clientToolNames.size > 0;
@@ -609,6 +639,8 @@ export class ChatUseCase {
           nativeToolGuard?.unblock(entry.jamId);
       }
       try {
+        if (adsModel && prompt)
+          await this.warmThreadAds(jwt, session, entry.jamId, run, false);
         await this.options.app.sendMessage(jwt, session.orgId, entry.jamId, {
           text: prompt,
           modelId,
@@ -692,6 +724,8 @@ export class ChatUseCase {
           throw error;
         }
       };
+      if (adsModel)
+        await this.warmThreadAds(jwt, session, jamId, run, true);
       try {
         thread = await create(run.promptVariant);
       } catch (error) {
@@ -728,6 +762,20 @@ export class ChatUseCase {
       }
       throw new DOMException("Aborted", "AbortError");
     }
+    const tryRetryAfterAds = async (error, noOutput) => {
+      if (!adsModel || !noOutput || adsGateRetries >= ADS_RETRY_LIMIT || !prompt || run.signal?.aborted)
+        return false;
+      if (!isAdsGateError(error))
+        return false;
+      adsGateRetries += 1;
+      try {
+        await this.resendAfterAds({ jwt, session, jamId: thread.id, prompt, modelId, run });
+      } catch (retryError) {
+        this.options.logger?.warn?.(`广告模型重试失败：${errorMessage(retryError)}`);
+        return false;
+      }
+      return true;
+    };
     let detailPromise = null;
     if (!reused) {
       const createBlocked = askError(thread);
@@ -891,25 +939,79 @@ export class ChatUseCase {
           else
             run.signal.addEventListener("abort", onToolBridgeAbort, { once: true });
         }
-        try {
-          const events = toolBridgeSession
-            ? toolBridgeSession.queue
-            : (async function* () {
+        let realtimeAttempt = 0;
+        for (;;) {
+          realtimeAttempt += 1;
+          let retryAttempt = false;
+          let events;
+          if (realtimeAttempt === 1) {
+            events = toolBridgeSession
+              ? toolBridgeSession.queue
+              : (async function* () {
+                  try {
+                    const step = await realtimeFirst;
+                    if (step.done)
+                      return;
+                    yield step.value;
+                    for (;; ) {
+                      const next = await realtimeIterator.next();
+                      if (next.done)
+                        return;
+                      yield next.value;
+                    }
+                  } finally {
+                    await realtimeIterator.return?.();
+                  }
+                })();
+          } else {
+            // A retry starts a fresh upstream turn on the same thread: reset
+            // the per-turn counters and reopen the realtime stream.
+            emitted = false;
+            emittedText = false;
+            reasoningText = "";
+            nativeToolSeen = false;
+            nativeToolCount = 0;
+            realtimeContent = "";
+            clearFallbackTimers();
+            if (toolBridgeActive) {
+              if (toolBridgeSession)
+                toolBridgeHub.closeSession(thread.id, toolBridgeSession);
+              toolBridgeSession = toolBridgeHub.sessionFor(thread.id, {
+                realtime,
+                token: jwt,
+                refreshToken: () => this.sessionJwt(session, run.signal),
+                accountKey: account,
+              });
+              events = toolBridgeSession.queue;
+            } else {
+              const iter = realtime.stream({
+                token: jwt,
+                refreshToken: () => this.sessionJwt(session, run.signal),
+                jamId: thread.id,
+                accountKey: account,
+                signal: run.signal
+              })[Symbol.asyncIterator]();
+              const first = iter.next();
+              first.catch(() => {});
+              events = (async function* () {
                 try {
-                  const step = await realtimeFirst;
+                  const step = await first;
                   if (step.done)
                     return;
                   yield step.value;
                   for (;; ) {
-                    const next = await realtimeIterator.next();
+                    const next = await iter.next();
                     if (next.done)
                       return;
                     yield next.value;
                   }
                 } finally {
-                  await realtimeIterator.return?.();
+                  await iter.return?.();
                 }
               })();
+            }
+          }
+          try {
           for await (const event of events) {
             if (event.type === "held_tool") {
               const calls = Array.isArray(event.calls) ? event.calls.filter((call) => call && typeof call.name === "string") : [];
@@ -1024,6 +1126,10 @@ export class ChatUseCase {
             if (event.type === "failed") {
               clearFallbackTimers();
               const failure = await this.jamFailure(jwt, session.orgId, thread.id, run.signal, session.clientId);
+              if (await tryRetryAfterAds(failure, !emitted && !emittedText)) {
+                retryAttempt = true;
+                break;
+              }
               if (isEmptyReplyError(failure) && promoteReasoning()) {
                 yield* finishWithReasoning(true);
                 return;
@@ -1033,6 +1139,10 @@ export class ChatUseCase {
             }
             if (event.type === "error") {
               clearFallbackTimers();
+              if (await tryRetryAfterAds(event.error, !emitted && !emittedText)) {
+                retryAttempt = true;
+                break;
+              }
               if (isEmptyReplyError(event.error) && promoteReasoning()) {
                 yield* finishWithReasoning(true);
                 return;
@@ -1044,6 +1154,8 @@ export class ChatUseCase {
             }
             yield event;
           }
+          if (retryAttempt)
+            continue;
           clearFallbackTimers();
           if (emitted) {
             if (promoteReasoning()) {
@@ -1063,6 +1175,7 @@ export class ChatUseCase {
             yield* finishWithError(new CapyError("upstream_unavailable", "实时流在完成前中断"));
             return;
           }
+          break;
         } catch (error) {
           clearFallbackTimers();
           if (isAbort(error))
@@ -1096,13 +1209,21 @@ export class ChatUseCase {
             fallbackBase = realtimeContent;
             publicFallback = true;
           } else {
-            yield* finishWithError(error instanceof CapyError ? error : new CapyError("upstream_unavailable", errorMessage(error), { cause: error }));
-            return;
+            if (await tryRetryAfterAds(error, !emitted && !emittedText)) {
+              retryAttempt = true;
+            } else {
+              yield* finishWithError(error instanceof CapyError ? error : new CapyError("upstream_unavailable", errorMessage(error), { cause: error }));
+              return;
+            }
           }
         } finally {
           if (onToolBridgeAbort && run.signal)
             run.signal.removeEventListener("abort", onToolBridgeAbort);
         }
+        if (retryAttempt)
+          continue;
+        break;
+      }
       }
       if (reused && !publicFallback) {
         yield* finishWithError(new CapyError("upstream_unavailable", "复用线程需要实时流"));
@@ -1130,63 +1251,128 @@ export class ChatUseCase {
           pubAccum = text;
         return reconcileCumulative(pubAccum);
       };
-      const normalizer = new PublicSseNormalizer;
+      let normalizer = new PublicSseNormalizer;
       let cursor = "";
       let publicError = null;
-      for (let attempt = 1; attempt <= PUBLIC_SSE_MAX_ATTEMPTS; attempt += 1) {
-        try {
-          const afterId = cursor || fallbackCursor;
-          const streamOptions = {
-            // Never ask the server to close on run end: a freshly queued
-            // message may not have moved the thread to "working" yet, and
-            // until=run would then close the stream immediately. The
-            // normalizer ends the loop on the run-end event instead.
-            untilRun: false,
-            ...(afterId ? { after: afterId } : {}),
-          };
-          for await (const frame of this.options.publicApi.streamThread(
-            session.accessToken,
-            thread.id,
-            run.signal,
-            streamOptions,
-          )) {
-            if (frame.id)
-              cursor = frame.id;
-            for (const event of normalizer.push(frame)) {
-              if (event.type === "delta") {
-                const out = reconcileDelta(event.text);
-                if (out)
-                  yield { type: "delta", text: out };
-                continue;
+      let adsPublicRetries = 0;
+      for (;;) {
+        let retryAdsCycle = false;
+        for (let attempt = 1; attempt <= PUBLIC_SSE_MAX_ATTEMPTS; attempt += 1) {
+          try {
+            const afterId = cursor || fallbackCursor;
+            const streamOptions = {
+              // Never ask the server to close on run end: a freshly queued
+              // message may not have moved the thread to "working" yet, and
+              // until=run would then close the stream immediately. The
+              // normalizer ends the loop on the run-end event instead.
+              untilRun: false,
+              ...(afterId ? { after: afterId } : {}),
+            };
+            for await (const frame of this.options.publicApi.streamThread(
+              session.accessToken,
+              thread.id,
+              run.signal,
+              streamOptions,
+            )) {
+              if (frame.id)
+                cursor = frame.id;
+              for (const event of normalizer.push(frame)) {
+                if (event.type === "delta") {
+                  const out = reconcileDelta(event.text);
+                  if (out)
+                    yield { type: "delta", text: out };
+                  continue;
+                }
+                yield event;
               }
-              yield event;
+              if (normalizer.completed)
+                break;
             }
-            if (normalizer.completed)
+            if (normalizer.completed || normalizer.hasError)
               break;
+            publicError = new CapyError("upstream_unavailable", "Capy 公开流在完成前中断");
+          } catch (error) {
+            if (isAbort(error) || run.signal?.aborted)
+              throw error;
+            publicError = error;
           }
           if (normalizer.completed || normalizer.hasError)
             break;
-          publicError = new CapyError("upstream_unavailable", "Capy 公开流在完成前中断");
-        } catch (error) {
-          if (isAbort(error) || run.signal?.aborted)
-            throw error;
-          publicError = error;
+          // The stream dropped before run-end. Ask the authoritative thread
+          // state whether the turn finished, failed, or is still running.
+          let status = "";
+          try {
+            const detail = await this.options.publicApi.getThread(session.accessToken, thread.id, run.signal);
+            status = String(detail?.status ?? "");
+          } catch (statusError) {
+            if (isAbort(statusError) || run.signal?.aborted)
+              throw statusError;
+          }
+          if (status === "failed" || status === "error") {
+            const failure = await this.jamFailure(jwt, session.orgId, thread.id, run.signal, session.clientId);
+            if (adsModel && !normalizer.text && adsPublicRetries < ADS_RETRY_LIMIT && isAdsGateError(failure)) {
+              adsPublicRetries += 1;
+              try {
+                await this.resendAfterAds({ jwt, session, jamId: thread.id, prompt, modelId, run });
+                fallbackCursor = await this.latestEventId(jwt, session.orgId, thread.id, run.signal, session.clientId);
+                normalizer = new PublicSseNormalizer;
+                cursor = "";
+                pubAccum = "";
+                pubPublished = "";
+                publicError = null;
+                retryAdsCycle = true;
+              } catch (retryError) {
+                this.options.logger?.warn?.(`广告模型重试失败：${errorMessage(retryError)}`);
+              }
+              if (retryAdsCycle)
+                break;
+            }
+            if (failure) {
+              yield* finishWithError(failure);
+              return;
+            }
+          } else if ((status === "idle" || status === "completed") && !normalizer.completed
+            && (normalizer.sawDelta || normalizer.text || !reused)) {
+            // The turn ended while our stream was disconnected: recover the
+            // final assistant text from the thread messages.
+            try {
+              const items = await this.options.publicApi.threadMessages(session.accessToken, thread.id, run.signal);
+              for (let i = items.length - 1; i >= 0; i -= 1) {
+                const item = items[i];
+                if (!item || item.source !== "assistant" || typeof item.text !== "string" || !item.text.trim())
+                  continue;
+                normalizer.finalText = item.text;
+                normalizer.lastText = item.text;
+                normalizer.sawRunEnd = true;
+                normalizer.dropped = false;
+                break;
+              }
+              if (normalizer.completed)
+                break;
+            } catch (messagesError) {
+              if (isAbort(messagesError) || run.signal?.aborted)
+                throw messagesError;
+            }
+          }
+          if (attempt < PUBLIC_SSE_MAX_ATTEMPTS) {
+            await new Promise((resolve) => {
+              const timer = setTimeout(resolve, PUBLIC_SSE_RETRY_MS * attempt);
+              timer.unref?.();
+              run.signal?.addEventListener("abort", () => {
+                clearTimeout(timer);
+                resolve();
+              }, { once: true });
+            });
+            if (run.signal?.aborted)
+              throw new DOMException("Aborted", "AbortError");
+            continue;
+          }
+          if (publicError)
+            throw publicError;
         }
-        if (attempt < PUBLIC_SSE_MAX_ATTEMPTS) {
-          await new Promise((resolve) => {
-            const timer = setTimeout(resolve, PUBLIC_SSE_RETRY_MS * attempt);
-            timer.unref?.();
-            run.signal?.addEventListener("abort", () => {
-              clearTimeout(timer);
-              resolve();
-            }, { once: true });
-          });
-          if (run.signal?.aborted)
-            throw new DOMException("Aborted", "AbortError");
+        if (retryAdsCycle)
           continue;
-        }
-        if (publicError)
-          throw publicError;
+        break;
       }
       if (!normalizer.text && !normalizer.hasError) {
         const failure = await this.jamFailure(jwt, session.orgId, thread.id, run.signal, session.clientId);
@@ -1441,13 +1627,6 @@ function mapJamError(code, message) {
     return new CapyError("model_not_found", message, { detail: code });
   return new CapyError("upstream_error", message, { detail: code });
 }
-function isAdsGateError(error) {
-  if (!error)
-    return false;
-  const detail = typeof error.detail === "string" ? error.detail : "";
-  const message = typeof error.message === "string" ? error.message : "";
-  return /ads[_-]?(?:required|blocked|limit|gate)/iu.test(detail) || /ads pay for this free model/iu.test(message);
-}
 function enhanceAdsError(error, jamId, onAdsRequired) {
   if (!isAdsGateError(error))
     return error;
@@ -1469,6 +1648,26 @@ function isAbort(error) {
 }
 function errorMessage(error) {
   return error instanceof Error ? error.message : String(error);
+}
+function sleepMs(ms, signal) {
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(new DOMException("Aborted", "AbortError"));
+      return;
+    }
+    let timer = null;
+    const onAbort = () => {
+      if (timer !== null)
+        clearTimeout(timer);
+      reject(new DOMException("Aborted", "AbortError"));
+    };
+    timer = setTimeout(() => {
+      signal?.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    timer.unref?.();
+    signal?.addEventListener("abort", onAbort, { once: true });
+  });
 }
 const NATIVE_TOOL_LIMIT = 5;
 function nativeToolCallOf(name, input, clientToolNames) {

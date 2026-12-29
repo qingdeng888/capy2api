@@ -213,6 +213,19 @@ export class CapyPublicClient {
       throw mapUpstream(response.status, body, text.slice(0, 300));
     return body ?? {};
   }
+  async getThread(apiKey, threadId, signal) {
+    const { response, body, text } = await requestJson(this.fetchImpl, `${CAPY_PUBLIC}/threads/${encodeURIComponent(threadId)}`, { method: "GET", headers: publicHeaders(apiKey), ...signal ? { signal } : {} }, 20000);
+    if (!response.ok)
+      throw mapUpstream(response.status, body, text.slice(0, 300));
+    return body ?? {};
+  }
+  async threadMessages(apiKey, threadId, signal) {
+    const { response, body, text } = await requestJson(this.fetchImpl, `${CAPY_PUBLIC}/threads/${encodeURIComponent(threadId)}/messages`, { method: "GET", headers: publicHeaders(apiKey), ...signal ? { signal } : {} }, 20000);
+    if (!response.ok)
+      throw mapUpstream(response.status, body, text.slice(0, 300));
+    const items = Array.isArray(body?.items) ? body.items : [];
+    return items;
+  }
   async balance(apiKey, signal) {
     const { response, body, text } = await requestJson(this.fetchImpl, `${CAPY_PUBLIC}/usage/balance`, { method: "GET", headers: publicHeaders(apiKey), ...signal ? { signal } : {} }, 20000);
     if (!response.ok)

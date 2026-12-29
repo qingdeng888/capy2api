@@ -21,7 +21,9 @@ Capy 协议层（登录、会话换票、API Key 签发、线程/实时流、工
 | OpenAI 兼容端点 | `GET /v1/models`、`POST /v1/chat/completions`、`POST /v1/responses`、`GET /v1/usage` |
 | 流式 / 非流式 | SSE 流式、非流式聚合；支持 `reasoning_content` 推理内容 |
 | 工具调用 | OpenAI `tools` / Anthropic `tool_use` / Responses API 工具；默认禁用 Capy 原生工具，统一通过 JSON 信封桥接客户端工具（`CAPY2API_NATIVE_TOOLS=1` 可放开无 tools 请求的原生工具） |
-| 多账号池 | 账号密码 / 验证码 / Cookie / 导入 JSON 添加；轮询 / 填充 / 随机策略；失败自动换号、429 冷却、401 自动刷新 |
+| 多账号池 | 账号密码 / 验证码 / Cookie / 导入 JSON 添加；轮询 / 填充 / 随机策略；按在途请求负载均衡与单号并发上限；全部冷却时回退最早恢复账号；失败自动换号、429 冷却、401 自动刷新 |
+| 广告模型 | `-ads` 免费模型建线程/发消息前自动拉取并加载广告素材与曝光像素，遇到 `ads_not_loaded` 自动补广告重试（最多 2 次） |
+| 账号保活 | 后台定时强制刷新各账号 Clerk 会话并持久化轮换后的 Cookie，账号页展示 `session_ok` / 会话异常 |
 | 会话粘性 | 按 `prompt_cache_key` / 会话头 / 首条消息固定账号，保护上游前缀缓存（TTL 可配） |
 | 线程自动清理 | 每个 Session ID 绑定上游 `jam_*` 线程；空闲超过 TTL（默认 2 小时）自动调用上游删除接口并清理本地绑定 / 工作区；账号池页可一键「清除上游所有 Threads」 |
 | 代理池 | 批量导入 HTTP/HTTPS/SOCKS5/SOCKS5H；固定 / 自动 / 轮询绑定；批量测试 / 启停 / 删除 |
@@ -93,6 +95,8 @@ pool+http://9.9.9.9:3128
 | `CAPY2API_STRATEGY` | `round_robin` | 默认选号策略：`round_robin` / `fill` / `random` |
 | `CAPY2API_COOLDOWN_MINUTES` | `60` | 账号冷却时长（分钟） |
 | `CAPY2API_MAX_ACCOUNT_RETRY` | `3` | 单请求最多尝试账号数 |
+| `CAPY2API_MAX_CONCURRENT_PER_ACCOUNT` | `2` | 单账号并发上限；有其它可用账号时优先换号，无可用账号时仍选在途最少的 |
+| `CAPY2API_ACCOUNT_KEEPALIVE_MS` | `300000` | 后台账号会话保活间隔（毫秒，默认 5 分钟，0 关闭） |
 | `CAPY2API_REALTIME` | `1` | 是否启用实时通道（线程复用 / 原生工具桥） |
 | `CAPY2API_THREAD_REUSE` | `1` | 是否复用 Capy 线程 |
 | `CAPY2API_THREAD_PERSIST` | `1` | 是否持久化线程映射到 `data/threads` |
