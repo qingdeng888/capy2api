@@ -160,6 +160,20 @@ export function pickAccount(exclude, opts = {}) {
   const active = d.accounts.filter((a) => a.status === 'active' && !(exclude && exclude.has(a.id)));
   if (active.length === 0) return null;
   const sessionKey = opts.sessionKey || '';
+  // A persisted thread binding wins over the in-memory sticky map and the
+  // configured strategy, so a Session ID keeps its account/thread across
+  // gateway restarts.
+  const preferredId = opts.preferredAccountId || '';
+  if (preferredId) {
+    const preferred = active.find((a) => a.id === preferredId);
+    if (preferred) {
+      if (sessionKey) {
+        sticky.bind(sessionKey, preferred.id);
+        sticky.touch(sessionKey);
+      }
+      return preferred;
+    }
+  }
   if (sessionKey) {
     const boundId = sticky.get(sessionKey);
     if (boundId) {

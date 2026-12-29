@@ -20,6 +20,7 @@ import {
   parseResponsesRequest, encodeResponsesCompletion, encodeResponsesStream, encodeResponsesToolStream,
 } from './capy/protocol/responses.mjs';
 import { resolveModelId, reasoningModeOf } from './capy/domain/model.mjs';
+import { sessionRouteKeyOf } from './capy/application/conversation.mjs';
 import { collectAttachments } from './capy/application/attachments.mjs';
 import { sanitizeMessageUserMessages, sanitizeMessageUserStream, sniffToolPrefix, sniffToolStream } from './capy/application/tool-sniff.mjs';
 import { estimateTokens, estimateTokensOfMessages } from './capy/adapters/platform/token-estimate.mjs';
@@ -90,6 +91,21 @@ function conversationOf(req, body, route) {
     || requestHeader(req, 'x-tfy-conversation-id').trim()
     || (body && typeof body.prompt_cache_key === 'string' ? body.prompt_cache_key.trim() : '');
   return { clientFingerprint, sessionId: generic, subagentId: '', parentSubagentId: '', declared: Boolean(generic) };
+}
+
+// A session's thread lives on one account. After a gateway restart the
+// in-memory sticky map is empty, so look up the persisted thread binding to
+// pick that same account before falling back to the configured strategy.
+function preferredAccountId(sessionRouteKey, previousResponseId) {
+  let entry;
+  if (previousResponseId)
+    entry = conversations.ownerOfResponse(previousResponseId);
+  else if (sessionRouteKey)
+    entry = conversations.findBySessionKey(sessionRouteKey)[0];
+  if (!entry || entry.dropped || !entry.accountKey)
+    return '';
+  const acc = pool.getRawAccounts().find((item) => `${item.uid || item.name}@${item.orgId}` === entry.accountKey);
+  return acc ? acc.id : '';
 }
 
 function readJsonBody(req) {
@@ -549,6 +565,19 @@ async function handleChat(req, res, ctx, isResponses) {
   ctx.model = requestedModel;
   ctx.stream = body.stream === true;
   ctx.sessionKey = sticky.keyFor({ headers: req.headers, body, keyId: keyRec.id, model: requestedModel });
+  let parsedRequest = null;
+  try {
+    parsedRequest = isResponses ? parseResponsesRequest(body) : parseChatRequest(body);
+  } catch {}
+  const conversation = conversationOf(req, body, ctx.path);
+  const routeConversation = parsedRequest?.conversationId
+    ? { ...conversation, conversationId: parsedRequest.conversationId }
+    : conversation;
+  const sessionRouteKey = sessionRouteKeyOf(routeConversation, parsedRequest?.messages ?? []);
+  const previousResponseId = isResponses && typeof body.previous_response_id === 'string'
+    ? body.previous_response_id.trim()
+    : '';
+  const preferredAccount = preferredAccountId(sessionRouteKey, previousResponseId);
   const controller = new AbortController();
   res.on('close', () => {
     if (!res.writableFinished) controller.abort();
@@ -557,7 +586,7 @@ async function handleChat(req, res, ctx, isResponses) {
   let lastError = null;
   let lastStatus = 503;
   for (let attempt = 0; attempt < cfg.MAX_ACCOUNT_RETRY; attempt++) {
-    const acc = pool.pickAccount(exclude, { sessionKey: ctx.sessionKey });
+    const acc = pool.pickAccount(exclude, { sessionKey: ctx.sessionKey, preferredAccountId: preferredAccount });
     if (!acc) break;
     exclude.add(acc.id);
     ctx.account = acc;

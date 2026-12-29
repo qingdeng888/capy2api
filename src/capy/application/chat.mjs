@@ -3,7 +3,7 @@ import { buildDeltaPrompt, buildPrompt, PROMPT_CHAR_LIMIT, textOfContent } from 
 import { CapyError, isAccountSuspended, isAuthError } from "../domain/errors.mjs";
 import { threadUrl } from "../adapters/capy/endpoints.mjs";
 import { DeviceUseCase } from "./device.mjs";
-import { conversationKeyOf, hashMessages, lastUserText } from "./conversation.mjs";
+import { conversationKeyOf, hashMessages, lastUserText, sessionRouteKeyOf } from "./conversation.mjs";
 import { SharedInflight } from "./shared-inflight.mjs";
 import { PublicSseNormalizer } from "./stream.mjs";
 import { forcedToolName, isBridgeableHandler, nativeToolCode, parseClientTools, rewriteCapyTools } from "./tool-bridge.mjs";
@@ -132,6 +132,7 @@ export class ChatUseCase {
     const clientTools = parseClientTools(request.tools ?? []);
     const clientToolNames = new Set(clientTools.map((tool) => tool.name));
     const toolBridge = clientToolNames.size > 0;
+    const sessionRouteKey = sessionRouteKeyOf(run.conversation ?? {}, request.messages);
     const toolInstruction = this.options.toolsEnabled ? this.options.tools.instruction(request.tools ?? [], request.toolChoice) : "";
     const toolHash = toolInstruction ? hashMessages([{ role: "system", content: toolInstruction }]) : "";
     const nativeToolGuard = this.options.nativeToolGuard;
@@ -458,6 +459,7 @@ export class ChatUseCase {
         const patch = {
           toolHash,
           modelId,
+          ...sessionRouteKey ? { sessionKey: sessionRouteKey } : {},
           needsProbe,
           heldTool: keepForTool,
           interruptPending,
@@ -484,6 +486,7 @@ export class ChatUseCase {
               jamId: thread.id,
               accountKey: account,
               orgId: session.orgId,
+              ...sessionRouteKey ? { sessionKey: sessionRouteKey } : {},
               modelId,
               targetKey,
               target,

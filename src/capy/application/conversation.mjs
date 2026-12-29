@@ -65,6 +65,40 @@ export function conversationKeyOf({ accountKey, orgId, modelId, targetKey, conve
   return digest(parts.join("\0"));
 }
 
+/**
+ * Account-independent key for one client conversation/session. Stored on a
+ * thread binding so the next request (even after a gateway restart) picks the
+ * same account instead of round-robinning onto a different thread.
+ */
+export function sessionRouteKeyOf(conversation = {}, messages = []) {
+  const sessionId = clean(conversation.sessionId);
+  const subagentId = clean(conversation.subagentId);
+  const parentSubagentId = clean(conversation.parentSubagentId);
+  const conversationId = clean(conversation.conversationId);
+  const clientFingerprint = clean(conversation.clientFingerprint);
+  const parts = [];
+  if (clientFingerprint)
+    parts.push(`client:${clientFingerprint}`);
+  if (sessionId)
+    parts.push(`session:${sessionId}`);
+  if (subagentId)
+    parts.push(`subagent:${subagentId}`);
+  if (parentSubagentId)
+    parts.push(`parent:${parentSubagentId}`);
+  if (conversationId)
+    parts.push(`conv:${conversationId}`);
+  if (!sessionId && !subagentId && !conversationId) {
+    const seed = derivedSeed(Array.isArray(messages) ? messages : []);
+    if (seed)
+      parts.push(`derived:${seed}`);
+  }
+  // A route key with only the client fingerprint is not specific to a
+  // conversation and would make every session share one account.
+  if (parts.length === 0 || (parts.length === 1 && clientFingerprint && !sessionId && !subagentId && !conversationId && !parentSubagentId))
+    return "";
+  return digest(parts.join("\0"));
+}
+
 export function lastUserText(messages) {
   const list = Array.isArray(messages) ? messages : [];
   for (let index = list.length - 1; index >= 0; index -= 1) {
@@ -96,6 +130,7 @@ function normalizeEntry(raw, accountKey, now, ttlMs) {
     jamId,
     accountKey: owner,
     orgId,
+    sessionKey: clean(raw.sessionKey),
     modelId: clean(raw.modelId),
     targetKey: clean(raw.targetKey),
     ...raw.target && typeof raw.target === "object" && !Array.isArray(raw.target) ? { target: raw.target } : {},
@@ -212,6 +247,7 @@ export class ConversationRegistry {
         jamId: entry.jamId,
         accountKey: entry.accountKey,
         orgId: entry.orgId,
+        sessionKey: entry.sessionKey ?? "",
         modelId: entry.modelId,
         targetKey: entry.targetKey,
         ...entry.target ? { target: entry.target } : {},
@@ -308,6 +344,34 @@ export class ConversationRegistry {
   get(key) {
     this.sweep();
     return this.entries.get(key);
+  }
+
+  /** Entries bound to the same account-independent session key, newest first. */
+  findBySessionKey(sessionKey) {
+    this.sweep();
+    const wanted = clean(sessionKey);
+    if (!wanted)
+      return [];
+    const out = [];
+    for (const entry of this.entries.values()) {
+      if (entry.dropped || !entry.jamId || entry.sessionKey !== wanted)
+        continue;
+      out.push(entry);
+    }
+    out.sort((a, b) => (b.lastUsed || 0) - (a.lastUsed || 0));
+    return out;
+  }
+
+  /** Entry that owns a stored Responses API response id, when still valid. */
+  ownerOfResponse(responseId) {
+    const id = clean(responseId);
+    if (!id)
+      return undefined;
+    const record = this.responses.get(id);
+    const entry = record?.entry;
+    if (!entry || entry.dropped)
+      return undefined;
+    return entry;
   }
 
   makeLease(key, entry) {
